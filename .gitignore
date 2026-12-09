@@ -11,3 +11,6 @@ vendor/
 .local
 .task
 coverage.out
+
+# Private local Ignite configuration
+/config.yml
