@@ -9,7 +9,6 @@ import (
 
 	gnfdclient "github.com/bnb-chain/greenfield/sdk/client"
 	"github.com/bnb-chain/greenfield/sdk/client/test"
-	"github.com/bnb-chain/greenfield/sdk/keys"
 )
 
 func TestBankBalance(t *testing.T) {
@@ -27,9 +26,6 @@ func TestBankBalance(t *testing.T) {
 }
 
 func TestBankAllBalances(t *testing.T) {
-	km, err := keys.NewPrivateKeyManager("e3ac46e277677f0f103774019d03bd89c7b4b5ecc554b2650bd5d5127992c20c")
-	assert.NoError(t, err)
-	t.Log(km)
 	client, err := gnfdclient.NewGreenfieldClient(test.TEST_RPC_ADDR, test.TEST_CHAIN_ID, gnfdclient.WithWebSocketClient())
 	assert.NoError(t, err)
 

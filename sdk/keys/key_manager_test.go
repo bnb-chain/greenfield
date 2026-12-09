@@ -5,14 +5,17 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/cosmos/cosmos-sdk/crypto/keys/eth/ethsecp256k1"
 	"github.com/prysmaticlabs/prysm/v5/crypto/bls"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCreateKeyManagerFromPrivateKeyHex(t *testing.T) {
 	planText := []byte("Test")
-	priv := "ab463aca3d2965233da3d1d6108aa521274c5ddc2369ff72970a52a451863fbf"
-	keyManager, err := NewPrivateKeyManager(priv)
+	raw, err := ethsecp256k1.GenPrivKey()
+	require.NoError(t, err)
+	keyManager, err := NewPrivateKeyManager(hex.EncodeToString(raw.Bytes()))
 	assert.NoError(t, err)
 	sigs, err := keyManager.Sign(planText)
 	assert.NoError(t, err)
