@@ -43,6 +43,7 @@ func (app *App) RegisterUpgradeHandlers(chainID string, serverCfg *serverconfig.
 	app.registerTaigaUpgradeHandler()
 	app.registerSteppeUpgradeHandler()
 	app.registerCerradoUpgradeHandler()
+	app.registerSponsorPaymentProtectionUpgradeHandler()
 	return nil
 }
 
@@ -407,5 +408,22 @@ func (app *App) registerCerradoUpgradeHandler() {
 		func() error {
 			app.Logger().Info("Init Cerrado upgrade")
 			return nil
+		})
+}
+
+func (app *App) registerSponsorPaymentProtectionUpgradeHandler() {
+	app.UpgradeKeeper.SetUpgradeHandler(storagemoduletypes.SponsorPaymentProtectionUpgrade,
+		func(ctx sdk.Context, plan upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			app.Logger().Info("upgrade to ", plan.Name)
+			migrationCtx, write := ctx.CacheContext()
+			if err := app.StorageKeeper.BackfillBucketReservedRates(migrationCtx); err != nil {
+				return nil, err
+			}
+			versions, err := app.mm.RunMigrations(migrationCtx, app.configurator, fromVM)
+			if err != nil {
+				return nil, err
+			}
+			write()
+			return versions, nil
 		})
 }

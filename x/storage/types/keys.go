@@ -40,7 +40,10 @@ var (
 
 	ShadowObjectInfoPrefix = []byte{0x16}
 
-	LockedObjectCountPrefix = []byte{0x17} // key to track count of created/updating objects, which will involve lock fee
+	LockedObjectCountPrefix              = []byte{0x17} // key to track count of created/updating objects, which will involve lock fee
+	BucketReservationPrefix              = []byte{0x18}
+	UnreconciledBucketReservationsPrefix = []byte{0x19}
+	UnreconciledObjectReservationPrefix  = []byte{0x1a}
 
 	BucketByIDPrefix = []byte{0x21}
 	ObjectByIDPrefix = []byte{0x22}
@@ -174,6 +177,21 @@ func GetInternalBucketInfoKey(bucketID math.Uint) []byte {
 func GetLockedObjectCountKey(bucketId math.Uint) []byte {
 	var seq sequence.Sequence[math.Uint]
 	return append(LockedObjectCountPrefix, seq.EncodeSequence(bucketId)...)
+}
+
+func GetBucketReservationKey(bucketID math.Uint) []byte {
+	var seq sequence.Sequence[math.Uint]
+	return append(BucketReservationPrefix, seq.EncodeSequence(bucketID)...)
+}
+
+func GetUnreconciledBucketReservationsKey(bucketID math.Uint) []byte {
+	var seq sequence.Sequence[math.Uint]
+	return append(UnreconciledBucketReservationsPrefix, seq.EncodeSequence(bucketID)...)
+}
+
+func GetUnreconciledObjectReservationKey(objectID math.Uint) []byte {
+	var seq sequence.Sequence[math.Uint]
+	return append(UnreconciledObjectReservationPrefix, seq.EncodeSequence(objectID)...)
 }
 
 // GetBucketFlowRateLimitKey return the bucket rate limit store key

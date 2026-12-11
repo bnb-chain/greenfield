@@ -95,14 +95,17 @@ func (k Keeper) unChargeAndLimitBucket(ctx sdk.Context, bucketInfo *types.Bucket
 // setFlowRateLimit sets the flow rate limit of the bucket
 func (k Keeper) setFlowRateLimit(ctx sdk.Context, bucketInfo *types.BucketInfo, paymentAccount sdk.AccAddress, bucketName string, rateLimit sdkmath.Int) error {
 	currentRateLimit, found := k.getBucketFlowRateLimit(ctx, paymentAccount, sdk.MustAccAddressFromHex(bucketInfo.Owner), bucketName)
-
-	// do nothing if the bucket flow rate limit is already the same as the new rate limit
-	if found && currentRateLimit.FlowRateLimit.Equal(rateLimit) {
+	sameLimit := found && currentRateLimit.FlowRateLimit.Equal(rateLimit)
+	if sameLimit && !ctx.IsUpgraded(types.SponsorPaymentProtectionUpgrade) {
 		return nil
 	}
 
 	internalBucketInfo := k.MustGetInternalBucketInfo(ctx, bucketInfo.Id)
 	isRateLimited := k.IsBucketRateLimited(ctx, bucketName)
+	// A limited bucket may resume at the same limit after reservations are released.
+	if sameLimit && !isRateLimited {
+		return nil
+	}
 
 	if found && isRateLimited {
 		internalBucketInfo.PriceTime = ctx.BlockTime().Unix()
@@ -111,7 +114,10 @@ func (k Keeper) setFlowRateLimit(ctx sdk.Context, bucketInfo *types.BucketInfo, 
 		if err != nil {
 			return fmt.Errorf("get bucket currentBill failed: %s %s", bucketInfo.BucketName, err.Error())
 		}
-		totalOutFlowRate := getTotalOutFlowRate(currentBill.Flows)
+		totalOutFlowRate := k.bucketCommittedRate(ctx, bucketInfo.Id, getTotalOutFlowRate(currentBill.Flows))
+		if k.checkUnreconciledBucketReservations(ctx, bucketInfo, totalOutFlowRate) != nil {
+			return nil
+		}
 
 		// if the total net flow rate is less than or equal to the new rate limit,
 		// resume the charge of the bucket and delete the flow rate limit status
@@ -222,6 +228,15 @@ func (k Keeper) isBucketFlowRateUnderLimit(ctx sdk.Context, paymentAccount, buck
 	totalFlowRate := getTotalOutFlowRate(userFlows.Flows)
 
 	return k.isBucketFlowRateUnderLimitWithRate(ctx, paymentAccount, bucketOwner, bucketName, totalFlowRate)
+}
+
+func (k Keeper) isBucketCommittedRateUnderLimit(ctx sdk.Context, bucket *types.BucketInfo, billedRate sdkmath.Int) error {
+	if err := k.checkUnreconciledBucketReservations(ctx, bucket, billedRate); err != nil {
+		return err
+	}
+	return k.isBucketFlowRateUnderLimitWithRate(ctx,
+		sdk.MustAccAddressFromHex(bucket.PaymentAddress), sdk.MustAccAddressFromHex(bucket.Owner), bucket.BucketName,
+		k.bucketCommittedRate(ctx, bucket.Id, billedRate))
 }
 
 // shouldCheckRateLimit checks if the flow rate of the bucket should be checked
