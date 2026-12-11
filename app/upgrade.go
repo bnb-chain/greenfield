@@ -43,6 +43,11 @@ func (app *App) RegisterUpgradeHandlers(chainID string, serverCfg *serverconfig.
 	app.registerTaigaUpgradeHandler()
 	app.registerSteppeUpgradeHandler()
 	app.registerCerradoUpgradeHandler()
+	app.UpgradeKeeper.SetUpgradeHandler(paymenttypes.AutoSettleQueueUpgrade,
+		func(ctx sdk.Context, plan upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			app.Logger().Info("upgrade to ", plan.Name)
+			return app.mm.RunMigrations(ctx, app.configurator, fromVM)
+		})
 	return nil
 }
 

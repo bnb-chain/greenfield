@@ -14,6 +14,9 @@ var (
 
 const (
 	ForceUpdateStreamRecordKey = "force_update_stream_record"
+
+	// AutoSettleQueueUpgrade enables the repair of the AutoSettle queue.
+	AutoSettleQueueUpgrade = "payment-auto-settle"
 )
 
 const (
