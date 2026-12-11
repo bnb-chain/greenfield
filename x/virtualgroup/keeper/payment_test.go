@@ -34,6 +34,7 @@ type TestSuite struct {
 	accountKeeper *types.MockAccountKeeper
 	spKeeper      *types.MockSpKeeper
 	paymentKeeper *types.MockPaymentKeeper
+	storageKeeper *types.MockStorageKeeper
 
 	ctx sdk.Context
 }
@@ -49,6 +50,7 @@ func (s *TestSuite) SetupTest() {
 	accountKeeper := types.NewMockAccountKeeper(ctrl)
 	spKeeper := types.NewMockSpKeeper(ctrl)
 	paymentKeeper := types.NewMockPaymentKeeper(ctrl)
+	storageKeeper := types.NewMockStorageKeeper(ctrl)
 
 	s.ctx = testCtx.Ctx
 	s.virtualgroupKeeper = keeper.NewKeeper(
@@ -62,11 +64,14 @@ func (s *TestSuite) SetupTest() {
 		paymentKeeper,
 	)
 
+	s.virtualgroupKeeper.SetStorageKeeper(storageKeeper)
+
 	s.cdc = encCfg.Codec
 	s.bankKeeper = bankKeeper
 	s.accountKeeper = accountKeeper
 	s.spKeeper = spKeeper
 	s.paymentKeeper = paymentKeeper
+	s.storageKeeper = storageKeeper
 
 	err := s.virtualgroupKeeper.SetParams(s.ctx, types.DefaultParams())
 	s.Require().NoError(err)
@@ -182,6 +187,8 @@ func (s *TestSuite) TestDeleteGVG_BeforePrairie_SkipsSettlement() {
 	// NOTE: No QueryDynamicBalance expectation set — if the settlement code path
 	// is incorrectly reached, gomock will fail with "unexpected call".
 
+	s.storageKeeper.EXPECT().HasGVGReferences(gomock.Any(), uint32(1)).Return(false, nil)
+
 	err := s.virtualgroupKeeper.DeleteGVG(s.ctx, primarySp, 1)
 	require.NoError(s.T(), err)
 
@@ -236,10 +243,50 @@ func (s *TestSuite) TestDeleteGVG_AfterPrairie_SettlesBalance() {
 	s.paymentKeeper.EXPECT().IsEmptyNetFlow(gomock.Any(), gomock.Any()).
 		Return(true)
 
+	s.storageKeeper.EXPECT().HasGVGReferences(gomock.Any(), uint32(1)).Return(false, nil)
+
 	err := s.virtualgroupKeeper.DeleteGVG(ctx, primarySp, 1)
 	require.NoError(s.T(), err)
 
 	// GVG should be deleted
 	_, found := s.virtualgroupKeeper.GetGVG(ctx, 1)
 	require.False(s.T(), found)
+}
+
+func (s *TestSuite) TestDeleteGVG_RequiresReferenceCheck() {
+	ctx := sdk.NewContext(
+		s.ctx.MultiStore(),
+		s.ctx.BlockHeader(),
+		false,
+		func(_ sdk.Context, name string) bool {
+			return name == upgradetypes.Prairie
+		},
+		s.ctx.Logger(),
+	)
+	primarySp, _, gvg, family := s.setupGVGForDelete(ctx)
+	indexErr := errors.New("GVG reference index is unavailable")
+	paymentAddr := sdk.MustAccAddressFromHex(gvg.VirtualPaymentAddress)
+
+	for _, tc := range []struct {
+		hasReferences bool
+		indexErr      error
+		wantErr       error
+	}{
+		{hasReferences: true, wantErr: types.ErrGVGNotEmpty},
+		{indexErr: indexErr, wantErr: indexErr},
+	} {
+		// The mock allows the preliminary read only. Settlement and refunds must not run.
+		s.paymentKeeper.EXPECT().IsEmptyNetFlow(gomock.Any(), paymentAddr).Return(true)
+		s.storageKeeper.EXPECT().HasGVGReferences(gomock.Any(), gvg.Id).
+			Return(tc.hasReferences, tc.indexErr)
+
+		s.Require().ErrorIs(s.virtualgroupKeeper.DeleteGVG(ctx, primarySp, gvg.Id), tc.wantErr)
+
+		gotGVG, found := s.virtualgroupKeeper.GetGVG(ctx, gvg.Id)
+		s.Require().True(found)
+		s.Require().Equal(gvg, gotGVG)
+		gotFamily, found := s.virtualgroupKeeper.GetGVGFamily(ctx, family.Id)
+		s.Require().True(found)
+		s.Require().Equal(family, gotFamily)
+	}
 }

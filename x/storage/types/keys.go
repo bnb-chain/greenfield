@@ -24,13 +24,16 @@ const (
 
 	// TStoreKey defines the transient store key
 	TStoreKey = "transient_storage"
+
+	GVGReferenceIndexUpgrade = "gvg-reference-index"
 )
 
 type RawID math.Uint
 
 var (
-	ParamsKey                = []byte{0x01}
-	VersionedParamsKeyPrefix = []byte{0x02}
+	ParamsKey                 = []byte{0x01}
+	VersionedParamsKeyPrefix  = []byte{0x02}
+	GVGReferenceIndexReadyKey = []byte{0x03}
 
 	BucketInfoPrefix         = []byte{0x11}
 	ObjectInfoPrefix         = []byte{0x12}
@@ -41,6 +44,7 @@ var (
 	ShadowObjectInfoPrefix = []byte{0x16}
 
 	LockedObjectCountPrefix = []byte{0x17} // key to track count of created/updating objects, which will involve lock fee
+	GVGReferencePrefix      = []byte{0x18}
 
 	BucketByIDPrefix = []byte{0x21}
 	ObjectByIDPrefix = []byte{0x22}
@@ -169,6 +173,10 @@ func GetQuotaKey(bucketID math.Uint) []byte {
 func GetInternalBucketInfoKey(bucketID math.Uint) []byte {
 	var seq sequence.Sequence[math.Uint]
 	return append(InternalBucketInfoPrefix, seq.EncodeSequence(bucketID)...)
+}
+
+func GetGVGReferencePrefix(gvgID uint32) []byte {
+	return binary.BigEndian.AppendUint32(append([]byte(nil), GVGReferencePrefix...), gvgID)
 }
 
 func GetLockedObjectCountKey(bucketId math.Uint) []byte {
