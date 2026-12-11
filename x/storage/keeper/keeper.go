@@ -1251,6 +1251,21 @@ func (k Keeper) CopyObject(
 		}
 	}
 
+	dstObjectKey := types.GetObjectKey(dstBucketName, dstObjectName)
+	if ctx.IsUpgraded(gnfdtypes.CopyObjectAuthorizationUpgrade) {
+		verifyOpts := &permtypes.VerifyOptions{WantedSize: &srcObjectInfo.PayloadSize}
+		effect := k.VerifyBucketPermission(ctx, dstBucketInfo, operator, permtypes.ACTION_CREATE_OBJECT, verifyOpts)
+		if effect != permtypes.EFFECT_ALLOW {
+			return sdkmath.ZeroUint(), types.ErrAccessDenied.Wrapf(
+				"The operator(%s) has no CreateObject permission of the destination bucket(%s)",
+				operator.String(), dstBucketName,
+			)
+		}
+		if store.Has(dstObjectKey) {
+			return sdkmath.ZeroUint(), types.ErrObjectAlreadyExists
+		}
+	}
+
 	// check payload size, the empty object doesn't need sealed
 	var objectStatus types.ObjectStatus
 	if srcObjectInfo.PayloadSize == 0 {
@@ -1296,7 +1311,7 @@ func (k Keeper) CopyObject(
 	}
 
 	obz := k.cdc.MustMarshal(&objectInfo)
-	store.Set(types.GetObjectKey(dstBucketName, dstObjectName), k.objectSeq.EncodeSequence(objectInfo.Id))
+	store.Set(dstObjectKey, k.objectSeq.EncodeSequence(objectInfo.Id))
 	store.Set(types.GetObjectByIDKey(objectInfo.Id), obz)
 
 	if err := ctx.EventManager().EmitTypedEvents(&types.EventCopyObject{
