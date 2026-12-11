@@ -1,6 +1,7 @@
 package keeper
 
 import (
+	stderrors "errors"
 	"fmt"
 
 	"cosmossdk.io/errors"
@@ -13,6 +14,8 @@ import (
 	storagetypes "github.com/bnb-chain/greenfield/x/storage/types"
 	vgtypes "github.com/bnb-chain/greenfield/x/virtualgroup/types"
 )
+
+var errBucketHasStoreCharges = stderrors.New("unexpected total store charge size")
 
 func (k Keeper) ChargeBucketReadFee(ctx sdk.Context, bucketInfo *storagetypes.BucketInfo,
 	internalBucketInfo *storagetypes.InternalBucketInfo) error {
@@ -49,7 +52,7 @@ func (k Keeper) UnChargeBucketReadFee(ctx sdk.Context, bucketInfo *storagetypes.
 				"bucket", bucketInfo.BucketName, "bucketId", bucketInfo.Id, "totalChargeSize", internalBucketInfo.TotalChargeSize)
 			internalBucketInfo.TotalChargeSize = 0
 		} else {
-			return fmt.Errorf("unexpected total store charge size: %s, %d", bucketInfo.BucketName, internalBucketInfo.TotalChargeSize)
+			return fmt.Errorf("%w: %s, %d", errBucketHasStoreCharges, bucketInfo.BucketName, internalBucketInfo.TotalChargeSize)
 		}
 	}
 
