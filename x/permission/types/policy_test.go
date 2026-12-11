@@ -15,6 +15,24 @@ import (
 	"github.com/bnb-chain/greenfield/x/permission/types"
 )
 
+func TestPolicyEvalWithResourceValidation(t *testing.T) {
+	policy := &types.Policy{Statements: []*types.Statement{{
+		Effect:    types.EFFECT_ALLOW,
+		Actions:   []types.ActionType{types.ACTION_GET_OBJECT},
+		Resources: []string{"^document$", "file("},
+	}}}
+	opts := &types.VerifyOptions{Resource: "document"}
+	effect, _ := policy.EvalWithResourceValidation(types.ACTION_GET_OBJECT, time.Time{}, opts)
+	require.Equal(t, types.EFFECT_DENY, effect)
+
+	effect, _ = policy.EvalWithResourceValidation(types.ACTION_DELETE_OBJECT, time.Time{}, opts)
+	require.Equal(t, types.EFFECT_UNSPECIFIED, effect)
+
+	policy.Statements[0].Resources = []string{"^document$", "^file"}
+	effect, _ = policy.EvalWithResourceValidation(types.ACTION_GET_OBJECT, time.Time{}, opts)
+	require.Equal(t, types.EFFECT_ALLOW, effect)
+}
+
 func TestPolicy_BucketBasic(t *testing.T) {
 	tests := []struct {
 		name          string

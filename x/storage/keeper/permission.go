@@ -134,10 +134,14 @@ func (k Keeper) VerifyGroupPermission(ctx sdk.Context, groupInfo *types.GroupInf
 func (k Keeper) VerifyPolicy(ctx sdk.Context, resourceID math.Uint, resourceType gnfdresource.ResourceType,
 	operator sdk.AccAddress, action permtypes.ActionType, opts *permtypes.VerifyOptions,
 ) permtypes.Effect {
+	evaluate := (*permtypes.Policy).Eval
+	if ctx.IsUpgraded(permtypes.PolicyStatementValidationUpgrade) {
+		evaluate = (*permtypes.Policy).EvalWithResourceValidation
+	}
 	// verify policy which grant permission to account
 	policy, found := k.permKeeper.GetPolicyForAccount(ctx, resourceID, resourceType, operator)
 	if found {
-		effect, newPolicy := policy.Eval(action, ctx.BlockTime(), opts)
+		effect, newPolicy := evaluate(policy, action, ctx.BlockTime(), opts)
 		if effect != permtypes.EFFECT_UNSPECIFIED {
 			if effect == permtypes.EFFECT_ALLOW && action == permtypes.ACTION_CREATE_OBJECT && newPolicy != nil && ctx.TxBytes() != nil {
 				_, err := k.permKeeper.PutPolicy(ctx, newPolicy)
@@ -160,7 +164,7 @@ func (k Keeper) VerifyPolicy(ctx sdk.Context, resourceID math.Uint, resourceType
 			}
 			// check the group has the right permission of this resource
 			p := k.permKeeper.MustGetPolicyByID(ctx, item.PolicyId)
-			effect, newPolicy := p.Eval(action, ctx.BlockTime(), opts)
+			effect, newPolicy := evaluate(p, action, ctx.BlockTime(), opts)
 			if effect != permtypes.EFFECT_UNSPECIFIED {
 				// check the operator is the member of this group
 				groupMember, memberFound := k.permKeeper.GetGroupMember(ctx, item.GroupId, operator)
