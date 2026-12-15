@@ -1236,6 +1236,20 @@ func (k Keeper) CopyObject(
 			operator.String(), srcObjectInfo.BucketName, srcObjectInfo.ObjectName)
 	}
 
+	dstObjectKey := types.GetObjectKey(dstBucketName, dstObjectName)
+	if store.Has(dstObjectKey) {
+		return sdkmath.ZeroUint(), types.ErrObjectAlreadyExists
+	}
+
+	// Copy creates an object in the destination bucket and charges its payment account.
+	// Apply the same permission and quota checks as CreateObject before locking fees.
+	verifyOpts := &permtypes.VerifyOptions{WantedSize: &srcObjectInfo.PayloadSize}
+	effect = k.VerifyBucketPermission(ctx, dstBucketInfo, operator, permtypes.ACTION_CREATE_OBJECT, verifyOpts)
+	if effect != permtypes.EFFECT_ALLOW {
+		return sdkmath.ZeroUint(), types.ErrAccessDenied.Wrapf("The operator(%s) has no CreateObject permission of the destination bucket(%s)",
+			operator.String(), dstBucketName)
+	}
+
 	if !ctx.IsUpgraded(upgradetypes.Serengeti) {
 		if opts.PrimarySpApproval.ExpiredHeight < uint64(ctx.BlockHeight()) {
 			return sdkmath.ZeroUint(), errors.Wrapf(types.ErrInvalidApproval, "The approval of sp is expired.")
@@ -1296,7 +1310,7 @@ func (k Keeper) CopyObject(
 	}
 
 	obz := k.cdc.MustMarshal(&objectInfo)
-	store.Set(types.GetObjectKey(dstBucketName, dstObjectName), k.objectSeq.EncodeSequence(objectInfo.Id))
+	store.Set(dstObjectKey, k.objectSeq.EncodeSequence(objectInfo.Id))
 	store.Set(types.GetObjectByIDKey(objectInfo.Id), obz)
 
 	if err := ctx.EventManager().EmitTypedEvents(&types.EventCopyObject{
