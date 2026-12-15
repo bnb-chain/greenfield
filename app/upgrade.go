@@ -7,10 +7,13 @@ import (
 	gashubtypes "github.com/cosmos/cosmos-sdk/x/gashub/types"
 	upgradetypes "github.com/cosmos/cosmos-sdk/x/upgrade/types"
 
+	gnfdtypes "github.com/bnb-chain/greenfield/types"
 	bridgemoduletypes "github.com/bnb-chain/greenfield/x/bridge/types"
 	paymentmodule "github.com/bnb-chain/greenfield/x/payment"
 	paymentmodulekeeper "github.com/bnb-chain/greenfield/x/payment/keeper"
 	paymenttypes "github.com/bnb-chain/greenfield/x/payment/types"
+	permissiontypes "github.com/bnb-chain/greenfield/x/permission/types"
+	storagemodule "github.com/bnb-chain/greenfield/x/storage"
 	storagemodulekeeper "github.com/bnb-chain/greenfield/x/storage/keeper"
 	storagemoduletypes "github.com/bnb-chain/greenfield/x/storage/types"
 	virtualgroupmodule "github.com/bnb-chain/greenfield/x/virtualgroup"
@@ -43,6 +46,25 @@ func (app *App) RegisterUpgradeHandlers(chainID string, serverCfg *serverconfig.
 	app.registerTaigaUpgradeHandler()
 	app.registerSteppeUpgradeHandler()
 	app.registerCerradoUpgradeHandler()
+	app.registerSponsorPaymentProtectionUpgradeHandler()
+	app.UpgradeKeeper.SetUpgradeHandler(storagemoduletypes.DiscontinuedBucketAccountingUpgrade,
+		func(ctx sdk.Context, _ upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			return app.mm.RunMigrations(ctx, app.configurator, fromVM)
+		},
+	)
+	app.UpgradeKeeper.SetUpgradeHandler(paymenttypes.AutoSettleQueueUpgrade,
+		func(ctx sdk.Context, plan upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			app.Logger().Info("upgrade to ", plan.Name)
+			return app.mm.RunMigrations(ctx, app.configurator, fromVM)
+		})
+	app.registerPolicyStatementValidationUpgradeHandler()
+	app.UpgradeKeeper.SetUpgradeHandler(gnfdtypes.CopyObjectAuthorizationUpgrade,
+		func(ctx sdk.Context, _ upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			return app.mm.RunMigrations(ctx, app.configurator, fromVM)
+		},
+	)
+	app.registerGVGReferenceIndexUpgradeHandler()
+	app.registerRedundancyCounterUpgradeHandler()
 	return nil
 }
 
@@ -407,5 +429,64 @@ func (app *App) registerCerradoUpgradeHandler() {
 		func() error {
 			app.Logger().Info("Init Cerrado upgrade")
 			return nil
+		})
+}
+
+func (app *App) registerSponsorPaymentProtectionUpgradeHandler() {
+	app.UpgradeKeeper.SetUpgradeHandler(storagemoduletypes.SponsorPaymentProtectionUpgrade,
+		func(ctx sdk.Context, plan upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			app.Logger().Info("upgrade to ", plan.Name)
+			migrationCtx, write := ctx.CacheContext()
+			if err := app.StorageKeeper.BackfillBucketReservedRates(migrationCtx); err != nil {
+				return nil, err
+			}
+			versions, err := app.mm.RunMigrations(migrationCtx, app.configurator, fromVM)
+			if err != nil {
+				return nil, err
+			}
+			write()
+			return versions, nil
+		})
+}
+
+func (app *App) registerPolicyStatementValidationUpgradeHandler() {
+	app.UpgradeKeeper.SetUpgradeHandler(permissiontypes.PolicyStatementValidationUpgrade,
+		func(ctx sdk.Context, plan upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			app.Logger().Info("upgrade to ", plan.Name)
+			return app.mm.RunMigrations(ctx, app.configurator, fromVM)
+		})
+}
+
+func (app *App) registerGVGReferenceIndexUpgradeHandler() {
+	storageModule := app.mm.Modules[storagemoduletypes.ModuleName].(*storagemodule.AppModule)
+	app.UpgradeKeeper.SetUpgradeHandler(storagemoduletypes.GVGReferenceIndexUpgrade,
+		func(ctx sdk.Context, plan upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			app.Logger().Info("upgrade to ", plan.Name)
+			cacheCtx, commit := ctx.CacheContext()
+			vm, err := app.mm.RunMigrations(cacheCtx, app.configurator, fromVM)
+			if err != nil {
+				if fromVM[storagemoduletypes.ModuleName] < 2 {
+					storageModule.SetConsensusVersion(1)
+				}
+				return nil, err
+			}
+			commit()
+			return vm, nil
+		})
+
+	app.UpgradeKeeper.SetUpgradeInitializer(storagemoduletypes.GVGReferenceIndexUpgrade,
+		func() error {
+			storageModule.SetConsensusVersion(2)
+			return nil
+		})
+}
+
+// registerRedundancyCounterUpgradeHandler repairs persisted role statistics before
+// enabling the corresponding lifecycle accounting rules.
+func (app *App) registerRedundancyCounterUpgradeHandler() {
+	app.UpgradeKeeper.SetUpgradeHandler(virtualgrouptypes.RedundancyCounterUpgrade,
+		func(ctx sdk.Context, plan upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			app.VirtualgroupKeeper.RebuildGVGRoleStatistics(ctx)
+			return fromVM, nil
 		})
 }

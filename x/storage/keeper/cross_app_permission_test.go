@@ -14,6 +14,7 @@ import (
 
 	"github.com/bnb-chain/greenfield/testutil/sample"
 	types2 "github.com/bnb-chain/greenfield/types"
+	"github.com/bnb-chain/greenfield/types/resource"
 	"github.com/bnb-chain/greenfield/x/permission/types"
 	"github.com/bnb-chain/greenfield/x/storage/keeper"
 	storageTypes "github.com/bnb-chain/greenfield/x/storage/types"
@@ -392,6 +393,74 @@ func (s *TestSuite) TestSynCreatePolicyTaigaGRN_OperatorNotOwner() {
 	res := app.ExecuteSynPackage(ctx, &sdk.CrossChainAppContext{}, serializedSynPackage)
 	s.Require().ErrorIs(res.Err, storageTypes.ErrAccessDenied)
 	s.Require().NotEmpty(res.Payload)
+}
+
+func (s *TestSuite) TestSynCreatePolicyStatementValidation() {
+	owner := sample.RandAccAddress()
+	resourceID := math.NewUint(1)
+	bucketName := "test-bucket"
+	ctx := s.ctxWithUpgrades(upgradetypes.Nagqu, upgradetypes.Pampas, upgradetypes.Mongolian,
+		upgradetypes.Taiga, types.PolicyStatementValidationUpgrade)
+	cases := []struct {
+		name        string
+		useGRN      bool
+		effect      types.Effect
+		pattern     string
+		wantInvalid bool
+	}{
+		{"valid statement by ID", false, types.EFFECT_ALLOW, "file.*", false},
+		{"valid statement by GRN", true, types.EFFECT_ALLOW, "file.*", false},
+		{"missing effect by ID", false, types.EFFECT_UNSPECIFIED, "file.*", true},
+		{"invalid pattern by GRN", true, types.EFFECT_ALLOW, "file(", true},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			ctrl := gomock.NewController(s.T())
+			storageKeeper := storageTypes.NewMockStorageKeeper(ctrl)
+			permissionKeeper := storageTypes.NewMockPermissionKeeper(ctrl)
+			app := keeper.NewPermissionApp(storageKeeper, permissionKeeper)
+			policy := types.CrossChainPolicy{
+				Principal: &types.Principal{Type: types.PRINCIPAL_TYPE_GNFD_ACCOUNT, Value: sample.RandAccAddressHex()},
+				Statements: []*types.Statement{{
+					Effect:    tc.effect,
+					Actions:   []types.ActionType{types.ACTION_GET_OBJECT},
+					Resources: []string{types2.NewObjectGRN(bucketName, tc.pattern).String()},
+				}},
+			}
+			if tc.useGRN {
+				grn := types2.NewBucketGRN(bucketName)
+				policy.XResourceGRN = &types.CrossChainPolicy_ResourceGRN{ResourceGRN: grn.String()}
+				storageKeeper.EXPECT().GetResourceOwnerAndIdFromGRN(gomock.Any(), *grn).Return(owner, resourceID, nil)
+			} else {
+				policy.ResourceType = resource.RESOURCE_TYPE_BUCKET
+				policy.ResourceId = resourceID
+				storageKeeper.EXPECT().GetBucketInfoById(gomock.Any(), resourceID).
+					Return(&storageTypes.BucketInfo{Owner: owner.String()}, true)
+			}
+			if !tc.wantInvalid {
+				storageKeeper.EXPECT().NormalizePrincipal(gomock.Any(), policy.Principal)
+				storageKeeper.EXPECT().ValidatePrincipal(gomock.Any(), owner, policy.Principal).Return(nil)
+				permissionKeeper.EXPECT().PutPolicy(gomock.Any(), gomock.Any()).Return(math.NewUint(2), nil)
+			}
+
+			data, err := policy.Marshal()
+			s.Require().NoError(err)
+			pack := storageTypes.CreatePolicySynPackage{Operator: owner, Data: data, ExtraData: []byte("test")}
+			payload := append([]byte{storageTypes.OperationCreatePolicy}, pack.MustSerialize()...)
+			res := app.ExecuteSynPackage(ctx, &sdk.CrossChainAppContext{}, payload)
+			ackPack, err := storageTypes.DeserializeCrossChainPackage(res.Payload, storageTypes.PermissionChannelId, sdk.AckCrossChainPackageType)
+			s.Require().NoError(err)
+			ack := ackPack.(*storageTypes.CreatePolicyAckPackage)
+			s.Require().Equal(pack.ExtraData, ack.ExtraData)
+			if tc.wantInvalid {
+				s.Require().ErrorIs(res.Err, types.ErrInvalidStatement)
+				s.Require().Equal(uint8(storageTypes.StatusFail), ack.Status)
+				return
+			}
+			s.Require().NoError(res.Err)
+			s.Require().Equal(uint8(storageTypes.StatusSuccess), ack.Status)
+		})
+	}
 }
 
 func (s *TestSuite) ctxWithUpgrades(names ...string) sdk.Context {

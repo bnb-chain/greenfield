@@ -24,13 +24,18 @@ const (
 
 	// TStoreKey defines the transient store key
 	TStoreKey = "transient_storage"
+
+	// DiscontinuedBucketAccountingUpgrade enables isolation of buckets with residual store charges.
+	DiscontinuedBucketAccountingUpgrade = "DiscontinuedBucketAccounting"
+	GVGReferenceIndexUpgrade            = "gvg-reference-index"
 )
 
 type RawID math.Uint
 
 var (
-	ParamsKey                = []byte{0x01}
-	VersionedParamsKeyPrefix = []byte{0x02}
+	ParamsKey                 = []byte{0x01}
+	VersionedParamsKeyPrefix  = []byte{0x02}
+	GVGReferenceIndexReadyKey = []byte{0x03}
 
 	BucketInfoPrefix         = []byte{0x11}
 	ObjectInfoPrefix         = []byte{0x12}
@@ -40,7 +45,11 @@ var (
 
 	ShadowObjectInfoPrefix = []byte{0x16}
 
-	LockedObjectCountPrefix = []byte{0x17} // key to track count of created/updating objects, which will involve lock fee
+	LockedObjectCountPrefix              = []byte{0x17} // key to track count of created/updating objects, which will involve lock fee
+	BucketReservationPrefix              = []byte{0x18}
+	UnreconciledBucketReservationsPrefix = []byte{0x19}
+	UnreconciledObjectReservationPrefix  = []byte{0x1a}
+	GVGReferencePrefix                   = []byte{0x1b}
 
 	BucketByIDPrefix = []byte{0x21}
 	ObjectByIDPrefix = []byte{0x22}
@@ -50,11 +59,12 @@ var (
 	ObjectSequencePrefix = []byte{0x32}
 	GroupSequencePrefix  = []byte{0x33}
 
-	DiscontinueObjectCountPrefix  = []byte{0x41}
-	DiscontinueBucketCountPrefix  = []byte{0x42}
-	DiscontinueObjectIdsPrefix    = []byte{0x43}
-	DiscontinueBucketIdsPrefix    = []byte{0x44}
-	DiscontinueObjectStatusPrefix = []byte{0x45}
+	DiscontinueObjectCountPrefix       = []byte{0x41}
+	DiscontinueBucketCountPrefix       = []byte{0x42}
+	DiscontinueObjectIdsPrefix         = []byte{0x43}
+	DiscontinueBucketIdsPrefix         = []byte{0x44}
+	DiscontinueObjectStatusPrefix      = []byte{0x45}
+	QuarantinedDiscontinueBucketPrefix = []byte{0x46}
 
 	// CurrentBlockDeleteStalePoliciesKey is the key for DeleteInfo which keep track of deleted resources in the current block,
 	//stale permission of these resources needs to be deleted.
@@ -135,6 +145,12 @@ func GetDiscontinueBucketIdsKey(timestamp int64) []byte {
 	return append(DiscontinueBucketIdsPrefix, bz...)
 }
 
+// GetQuarantinedDiscontinueBucketKey indexes a bucket awaiting accounting repair.
+func GetQuarantinedDiscontinueBucketKey(bucketId math.Uint) []byte {
+	var seq sequence.Sequence[math.Uint]
+	return append(QuarantinedDiscontinueBucketPrefix, seq.EncodeSequence(bucketId)...)
+}
+
 // GetDiscontinueObjectStatusKey return discontinue object status store key
 func GetDiscontinueObjectStatusKey(objectId math.Uint) []byte {
 	var seq sequence.Sequence[math.Uint]
@@ -171,9 +187,28 @@ func GetInternalBucketInfoKey(bucketID math.Uint) []byte {
 	return append(InternalBucketInfoPrefix, seq.EncodeSequence(bucketID)...)
 }
 
+func GetGVGReferencePrefix(gvgID uint32) []byte {
+	return binary.BigEndian.AppendUint32(append([]byte(nil), GVGReferencePrefix...), gvgID)
+}
+
 func GetLockedObjectCountKey(bucketId math.Uint) []byte {
 	var seq sequence.Sequence[math.Uint]
 	return append(LockedObjectCountPrefix, seq.EncodeSequence(bucketId)...)
+}
+
+func GetBucketReservationKey(bucketID math.Uint) []byte {
+	var seq sequence.Sequence[math.Uint]
+	return append(BucketReservationPrefix, seq.EncodeSequence(bucketID)...)
+}
+
+func GetUnreconciledBucketReservationsKey(bucketID math.Uint) []byte {
+	var seq sequence.Sequence[math.Uint]
+	return append(UnreconciledBucketReservationsPrefix, seq.EncodeSequence(bucketID)...)
+}
+
+func GetUnreconciledObjectReservationKey(objectID math.Uint) []byte {
+	var seq sequence.Sequence[math.Uint]
+	return append(UnreconciledObjectReservationPrefix, seq.EncodeSequence(objectID)...)
 }
 
 // GetBucketFlowRateLimitKey return the bucket rate limit store key

@@ -1,6 +1,7 @@
 package keeper
 
 import (
+	stderrors "errors"
 	"fmt"
 
 	"cosmossdk.io/errors"
@@ -13,6 +14,8 @@ import (
 	storagetypes "github.com/bnb-chain/greenfield/x/storage/types"
 	vgtypes "github.com/bnb-chain/greenfield/x/virtualgroup/types"
 )
+
+var errBucketHasStoreCharges = stderrors.New("unexpected total store charge size")
 
 func (k Keeper) ChargeBucketReadFee(ctx sdk.Context, bucketInfo *storagetypes.BucketInfo,
 	internalBucketInfo *storagetypes.InternalBucketInfo) error {
@@ -49,7 +52,7 @@ func (k Keeper) UnChargeBucketReadFee(ctx sdk.Context, bucketInfo *storagetypes.
 				"bucket", bucketInfo.BucketName, "bucketId", bucketInfo.Id, "totalChargeSize", internalBucketInfo.TotalChargeSize)
 			internalBucketInfo.TotalChargeSize = 0
 		} else {
-			return fmt.Errorf("unexpected total store charge size: %s, %d", bucketInfo.BucketName, internalBucketInfo.TotalChargeSize)
+			return fmt.Errorf("%w: %s, %d", errBucketHasStoreCharges, bucketInfo.BucketName, internalBucketInfo.TotalChargeSize)
 		}
 	}
 
@@ -144,6 +147,9 @@ func (k Keeper) lockObjectStoreFee(ctx sdk.Context, bucketInfo *storagetypes.Buc
 	if err != nil {
 		return fmt.Errorf("get object store fee rate failed: %s %s %w", bucketInfo.BucketName, objectName, err)
 	}
+	if err := k.checkUnreconciledBucketReservations(ctx, bucketInfo, rate); err != nil {
+		return err
+	}
 	if ctx.IsCheckTx() {
 		_ = ctx.EventManager().EmitTypedEvents(&types.EventFeePreview{
 			Account:        paymentAddr.String(),
@@ -154,18 +160,27 @@ func (k Keeper) lockObjectStoreFee(ctx sdk.Context, bucketInfo *storagetypes.Buc
 
 	if ctx.IsUpgraded(upgradetypes.Erdos) && k.shouldCheckRateLimit(ctx, paymentAddr, sdk.MustAccAddressFromHex(bucketInfo.Owner), bucketInfo.BucketName) {
 		internalBucketInfo := k.MustGetInternalBucketInfo(ctx, bucketInfo.Id)
+		billedRate := sdkmath.ZeroInt()
+		if ctx.IsUpgraded(storagetypes.SponsorPaymentProtectionUpgrade) {
+			if k.IsBucketRateLimited(ctx, bucketInfo.BucketName) {
+				return fmt.Errorf("bucket is rate limited: %s", bucketInfo.BucketName)
+			}
+			billed, err := k.GetBucketReadStoreBill(ctx, bucketInfo, internalBucketInfo)
+			if err != nil {
+				return fmt.Errorf("get current bucket bill failed: %s %s %w", bucketInfo.BucketName, objectName, err)
+			}
+			billedRate = getTotalOutFlowRate(billed.Flows)
+		}
 		internalBucketInfo.PriceTime = timestamp
 		nextBill, err := k.GetBucketReadStoreBill(ctx, bucketInfo, internalBucketInfo)
 		if err != nil {
 			return fmt.Errorf("get bucket bill failed: %s %s %w", bucketInfo.BucketName, objectName, err)
 		}
 
-		// the reason to add the rate here is the bill calculated may be empty if the lvg is not set,
-		// for example, the first object in the bucket, so we need to add the object rate to the next bill rate which may be 0
-		nextBillRate := getTotalOutFlowRate(nextBill.Flows)
-		nextBillRate = nextBillRate.Add(rate)
-
-		err = k.isBucketFlowRateUnderLimitWithRate(ctx, paymentAddr, sdk.MustAccAddressFromHex(bucketInfo.Owner), bucketInfo.BucketName, nextBillRate)
+		// Pending objects are still absent from both the current and repriced bills.
+		ongoingRate := sdkmath.MaxInt(billedRate, getTotalOutFlowRate(nextBill.Flows))
+		committedRate := k.bucketCommittedRate(ctx, bucketInfo.Id, ongoingRate.Add(rate))
+		err = k.isBucketFlowRateUnderLimitWithRate(ctx, paymentAddr, sdk.MustAccAddressFromHex(bucketInfo.Owner), bucketInfo.BucketName, committedRate)
 		if err != nil {
 			return err
 		}
@@ -179,35 +194,55 @@ func (k Keeper) lockObjectStoreFee(ctx sdk.Context, bucketInfo *storagetypes.Buc
 	if streamRecord.StaticBalance.IsNegative() {
 		return fmt.Errorf("static balance is not enough for %s %s, lacks %s", bucketInfo.BucketName, objectName, streamRecord.StaticBalance.Neg().String())
 	}
+	if ctx.IsUpgraded(storagetypes.SponsorPaymentProtectionUpgrade) {
+		return k.changeBucketReservation(ctx, bucketInfo.Id, rate, true)
+	}
 	return nil
 }
 
 // UnlockObjectStoreFee unlock store fee if the object is deleted in INIT state
 func (k Keeper) UnlockObjectStoreFee(ctx sdk.Context, bucketInfo *storagetypes.BucketInfo, objectInfo *storagetypes.ObjectInfo) error {
-	lockedBalance, _, err := k.GetObjectLockFee(ctx, objectInfo.GetLatestUpdatedTime(), objectInfo.PayloadSize)
-	if err != nil {
-		return fmt.Errorf("get object store fee rate failed: %s %s %w", bucketInfo.BucketName, objectInfo.ObjectName, err)
+	if err := k.checkReconciledObjectReservation(ctx, objectInfo.Id); err != nil {
+		return err
 	}
-	paymentAddr := sdk.MustAccAddressFromHex(bucketInfo.PaymentAddress)
-	change := types.NewDefaultStreamRecordChangeWithAddr(paymentAddr).WithLockBalanceChange(lockedBalance.Neg())
-	_, err = k.paymentKeeper.UpdateStreamRecordByAddr(ctx, change)
+	err := k.unlockObjectStoreFee(ctx, bucketInfo, objectInfo.GetLatestUpdatedTime(), objectInfo.PayloadSize)
 	if err != nil {
-		return fmt.Errorf("update stream record failed: %s %s %w", bucketInfo.BucketName, objectInfo.ObjectName, err)
+		return fmt.Errorf("unlock object store fee failed: %s %s %w", bucketInfo.BucketName, objectInfo.ObjectName, err)
 	}
 	return nil
 }
 
 // UnlockShadowObjectStoreFee unlock store fee if the object is deleted in INIT state
 func (k Keeper) UnlockShadowObjectStoreFee(ctx sdk.Context, bucketInfo *storagetypes.BucketInfo, objectInfo *storagetypes.ShadowObjectInfo) error {
-	lockedBalance, _, err := k.GetObjectLockFee(ctx, objectInfo.GetUpdatedAt(), objectInfo.PayloadSize)
+	err := k.unlockObjectStoreFee(ctx, bucketInfo, objectInfo.GetUpdatedAt(), objectInfo.PayloadSize)
 	if err != nil {
-		return fmt.Errorf("get shadow object store fee rate failed, objectID: %s %w", objectInfo.Id.String(), err)
+		return fmt.Errorf("unlock shadow object store fee failed, object ID: %s %w", objectInfo.Id, err)
 	}
+	return nil
+}
+
+func (k Keeper) unlockObjectStoreFee(ctx sdk.Context, bucketInfo *storagetypes.BucketInfo, timestamp int64, payloadSize uint64) error {
+	lockedBalance, rate, err := k.GetObjectLockFee(ctx, timestamp, payloadSize)
+	if err != nil {
+		return fmt.Errorf("get store fee rate: %w", err)
+	}
+
 	paymentAddr := sdk.MustAccAddressFromHex(bucketInfo.PaymentAddress)
 	change := types.NewDefaultStreamRecordChangeWithAddr(paymentAddr).WithLockBalanceChange(lockedBalance.Neg())
-	_, err = k.paymentKeeper.UpdateStreamRecordByAddr(ctx, change)
+	paymentCtx := ctx
+	if ctx.IsUpgraded(storagetypes.SponsorPaymentProtectionUpgrade) {
+		stream, found := k.paymentKeeper.GetStreamRecord(ctx, paymentAddr)
+		if found && stream.Status == types.STREAM_ACCOUNT_STATUS_FROZEN {
+			// Permit this release on a frozen account without forcing any other payment update.
+			paymentCtx = ctx.WithValue(types.ForceUpdateStreamRecordKey, true)
+		}
+	}
+	_, err = k.paymentKeeper.UpdateStreamRecordByAddr(paymentCtx, change)
 	if err != nil {
-		return fmt.Errorf("update stream record failed, objectID: %s %w", objectInfo.Id.String(), err)
+		return fmt.Errorf("update stream record: %w", err)
+	}
+	if ctx.IsUpgraded(storagetypes.SponsorPaymentProtectionUpgrade) {
+		return k.changeBucketReservation(ctx, bucketInfo.Id, rate, false)
 	}
 	return nil
 }
@@ -290,25 +325,94 @@ func (k Keeper) UnChargeObjectStoreFee(ctx sdk.Context, bucketInfo *storagetypes
 		return fmt.Errorf("get charge size failed: %s %s %w", bucketInfo.BucketName, objectInfo.ObjectName, err)
 	}
 
+	protected := ctx.IsUpgraded(storagetypes.SponsorPaymentProtectionUpgrade)
+	var timeToPay int64
+	var chargeEarlyFee bool
+	if protected {
+		timeToPay, err = k.remainingObjectReserveTime(ctx, internalBucketInfo.PriceTime, objectInfo)
+		if err != nil {
+			return err
+		}
+		chargeEarlyFee, err = k.shouldChargeEarlyDeletionFee(ctx, bucketInfo, internalBucketInfo, objectInfo, chargeSize, timeToPay)
+		if err != nil {
+			return err
+		}
+	}
+	forced, _ := ctx.Value(types.ForceUpdateStreamRecordKey).(bool)
+
 	userFlows, err := k.ChargeViaObjectChange(ctx, bucketInfo, internalBucketInfo, objectInfo, chargeSize, true)
 	if err != nil {
 		return fmt.Errorf("apply object store bill failed: %s %s %w", bucketInfo.BucketName, objectInfo.ObjectName, err)
 	}
 
-	blockTime := ctx.BlockTime().Unix()
-	versionParams, err := k.paymentKeeper.GetVersionedParamsWithTs(ctx, internalBucketInfo.PriceTime)
-	if err != nil {
-		return fmt.Errorf("failed to get versioned params: %w", err)
-	}
-	timeToPay := objectInfo.GetLatestUpdatedTime() + int64(versionParams.ReserveTime) - blockTime
-	if timeToPay > 0 { // store less than reserve time
-		err = k.ChargeObjectStoreFeeForEarlyDeletion(ctx, userFlows, bucketInfo, objectInfo, timeToPay)
-		forced, _ := ctx.Value(types.ForceUpdateStreamRecordKey).(bool) // force update in end block
-		if !forced && err != nil {
-			return fmt.Errorf("pay for early deletion failed: %s %s %w", bucketInfo.BucketName, objectInfo.ObjectName, err)
+	if !protected {
+		timeToPay, err = k.remainingObjectReserveTime(ctx, internalBucketInfo.PriceTime, objectInfo)
+		if err != nil {
+			return err
 		}
+		chargeEarlyFee = timeToPay > 0
+	}
+	if !chargeEarlyFee {
+		return nil
+	}
+
+	if forced && protected {
+		// Cleanup must proceed even when the payer cannot fund the fee. Use normal payment checks
+		// and commit the fee independently so a failed debit cannot leave recipient credits behind.
+		feeCtx, commitFee := ctx.WithValue(types.ForceUpdateStreamRecordKey, false).CacheContext()
+		err := k.ChargeObjectStoreFeeForEarlyDeletion(feeCtx, userFlows, bucketInfo, objectInfo, timeToPay)
+		if err == nil {
+			commitFee()
+		}
+		return nil
+	}
+	if err := k.ChargeObjectStoreFeeForEarlyDeletion(ctx, userFlows, bucketInfo, objectInfo, timeToPay); err != nil && !forced {
+		return fmt.Errorf("pay for early deletion failed: %s %s %w", bucketInfo.BucketName, objectInfo.ObjectName, err)
 	}
 	return nil
+}
+
+func (k Keeper) remainingObjectReserveTime(ctx sdk.Context, priceTime int64, objectInfo *storagetypes.ObjectInfo) (int64, error) {
+	versionParams, err := k.paymentKeeper.GetVersionedParamsWithTs(ctx, priceTime)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get versioned params: %w", err)
+	}
+	return objectInfo.GetLatestUpdatedTime() + int64(versionParams.ReserveTime) - ctx.BlockTime().Unix(), nil
+}
+
+func (k Keeper) shouldChargeEarlyDeletionFee(ctx sdk.Context, bucketInfo *storagetypes.BucketInfo,
+	internalBucketInfo *storagetypes.InternalBucketInfo, objectInfo *storagetypes.ObjectInfo, chargeSize uint64, timeToPay int64) (bool, error) {
+	if timeToPay <= 0 {
+		return false, nil
+	}
+	payer := sdk.MustAccAddressFromHex(bucketInfo.PaymentAddress)
+	owner := sdk.MustAccAddressFromHex(bucketInfo.Owner)
+	ownerPays := k.paymentKeeper.IsPaymentAccountOwner(ctx, payer, owner)
+	forced, _ := ctx.Value(types.ForceUpdateStreamRecordKey).(bool)
+	if forced {
+		return ownerPays, nil
+	}
+	limited := k.IsBucketRateLimited(ctx, bucketInfo.BucketName)
+	if ownerPays && !limited {
+		return true, nil
+	}
+
+	// Use the exact bill difference, including rounding, when deciding whether the
+	// operation would create a charge that the current payment account cannot authorize.
+	feeChange, _, _, err := k.getObjectStoreFeeChange(ctx, bucketInfo, internalBucketInfo, objectInfo, chargeSize, true)
+	if err != nil {
+		return false, err
+	}
+	if !getTotalOutFlowRate(feeChange.Flows).IsNegative() {
+		return false, nil
+	}
+	if limited {
+		return false, storagetypes.ErrChargeFailed.Wrapf("bucket %s is rate limited and cannot pay an early deletion fee", bucketInfo.BucketName)
+	}
+	return false, storagetypes.ErrChargeFailed.Wrapf(
+		"bucket %s must use an owner-controlled payment account to delete or replace an object before its reserve period ends",
+		bucketInfo.BucketName,
+	)
 }
 
 func (k Keeper) ChargeObjectStoreFeeForEarlyDeletion(ctx sdk.Context, userFlows []types.OutFlow, bucketInfo *storagetypes.BucketInfo, objectInfo *storagetypes.ObjectInfo, timeToPay int64) error {
@@ -360,10 +464,12 @@ func (k Keeper) ChargeViaBucketChange(ctx sdk.Context, bucketInfo *storagetypes.
 			return fmt.Errorf("payment account is not changed but the bucket is limited")
 		}
 
-		// check the bucket's new flow rate limit
-		err := k.isBucketFlowRateUnderLimit(ctx, sdk.MustAccAddressFromHex(bucketInfo.PaymentAddress), sdk.MustAccAddressFromHex(bucketInfo.Owner), bucketInfo.BucketName, newBill)
-		if err != nil {
-			return err
+		// Allow a reduction even when the existing commitments exceed the limit.
+		newBilledRate := getTotalOutFlowRate(newBill.Flows)
+		if !ctx.IsUpgraded(storagetypes.SponsorPaymentProtectionUpgrade) || prevPaymentAccount != bucketInfo.PaymentAddress || newBilledRate.GT(getTotalOutFlowRate(prevBill.Flows)) {
+			if err := k.isBucketCommittedRateUnderLimit(ctx, bucketInfo, newBilledRate); err != nil {
+				return err
+			}
 		}
 
 		if isPreviousBucketLimited {
@@ -392,20 +498,20 @@ func (k Keeper) ChargeViaBucketChange(ctx sdk.Context, bucketInfo *storagetypes.
 	return nil
 }
 
-func (k Keeper) ChargeViaObjectChange(ctx sdk.Context, bucketInfo *storagetypes.BucketInfo,
-	internalBucketInfo *storagetypes.InternalBucketInfo, objectInfo *storagetypes.ObjectInfo, chargeSize uint64, delete bool) ([]types.OutFlow, error) {
+func (k Keeper) getObjectStoreFeeChange(ctx sdk.Context, bucketInfo *storagetypes.BucketInfo,
+	internalBucketInfo *storagetypes.InternalBucketInfo, objectInfo *storagetypes.ObjectInfo, chargeSize uint64, delete bool) (types.UserFlows, *storagetypes.LocalVirtualGroup, uint64, error) {
 	userFlows := types.UserFlows{
 		From:  sdk.MustAccAddressFromHex(bucketInfo.PaymentAddress),
 		Flows: make([]types.OutFlow, 0),
 	}
 	gvgFamily, found := k.virtualGroupKeeper.GetGVGFamily(ctx, bucketInfo.GlobalVirtualGroupFamilyId)
 	if !found {
-		return nil, fmt.Errorf("get GVG family failed: %d", bucketInfo.GlobalVirtualGroupFamilyId)
+		return userFlows, nil, 0, fmt.Errorf("get GVG family failed: %d", bucketInfo.GlobalVirtualGroupFamilyId)
 	}
 
 	price, err := k.spKeeper.GetGlobalSpStorePriceByTime(ctx, internalBucketInfo.PriceTime)
 	if err != nil {
-		return nil, fmt.Errorf("get storage price failed: %d %w", internalBucketInfo.PriceTime, err)
+		return userFlows, nil, 0, fmt.Errorf("get storage price failed: %d %w", internalBucketInfo.PriceTime, err)
 	}
 
 	var lvg *storagetypes.LocalVirtualGroup
@@ -418,33 +524,45 @@ func (k Keeper) ChargeViaObjectChange(ctx sdk.Context, bucketInfo *storagetypes.
 
 	gvg, found := k.virtualGroupKeeper.GetGVG(ctx, lvg.GlobalVirtualGroupId)
 	if !found {
-		return nil, fmt.Errorf("get GVG failed: %d, %s", lvg.GlobalVirtualGroupId, lvg.String())
+		return userFlows, nil, 0, fmt.Errorf("get GVG failed: %d, %s", lvg.GlobalVirtualGroupId, lvg.String())
 	}
 
 	versionedParams, err := k.paymentKeeper.GetVersionedParamsWithTs(ctx, internalBucketInfo.PriceTime)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get validator tax rate: %w, time: %d", err, internalBucketInfo.PriceTime)
+		return userFlows, nil, 0, fmt.Errorf("failed to get validator tax rate: %w, time: %d", err, internalBucketInfo.PriceTime)
 	}
 
 	preOutFlows := k.calculateLVGStoreBill(ctx, price, versionedParams, gvgFamily, gvg, lvg)
-	var newOutFlows []types.OutFlow
-	if !delete { // seal object
-		internalBucketInfo.TotalChargeSize = internalBucketInfo.TotalChargeSize + chargeSize
-		lvg.TotalChargeSize = lvg.TotalChargeSize + chargeSize
-		newOutFlows = k.calculateLVGStoreBill(ctx, price, versionedParams, gvgFamily, gvg, lvg)
-	} else { // delete object
-		internalBucketInfo.TotalChargeSize = internalBucketInfo.TotalChargeSize - chargeSize
-		lvg.TotalChargeSize = lvg.TotalChargeSize - chargeSize
-		newOutFlows = k.calculateLVGStoreBill(ctx, price, versionedParams, gvgFamily, gvg, lvg)
+	updatedLVG := *lvg
+	if delete {
+		updatedLVG.TotalChargeSize -= chargeSize
+	} else {
+		updatedLVG.TotalChargeSize += chargeSize
 	}
+	newOutFlows := k.calculateLVGStoreBill(ctx, price, versionedParams, gvgFamily, gvg, &updatedLVG)
 
 	userFlows.Flows = append(userFlows.Flows, getNegFlows(preOutFlows)...)
 	userFlows.Flows = append(userFlows.Flows, newOutFlows...)
+	return userFlows, lvg, updatedLVG.TotalChargeSize, nil
+}
+
+func (k Keeper) ChargeViaObjectChange(ctx sdk.Context, bucketInfo *storagetypes.BucketInfo,
+	internalBucketInfo *storagetypes.InternalBucketInfo, objectInfo *storagetypes.ObjectInfo, chargeSize uint64, delete bool) ([]types.OutFlow, error) {
+	userFlows, lvg, lvgChargeSize, err := k.getObjectStoreFeeChange(ctx, bucketInfo, internalBucketInfo, objectInfo, chargeSize, delete)
+	if err != nil {
+		return nil, err
+	}
+	lvg.TotalChargeSize = lvgChargeSize
+	if delete {
+		internalBucketInfo.TotalChargeSize -= chargeSize
+	} else {
+		internalBucketInfo.TotalChargeSize += chargeSize
+	}
 
 	if ctx.IsUpgraded(upgradetypes.Erdos) {
 		var shouldApplyFlowRate = true
 		forced, _ := ctx.Value(types.ForceUpdateStreamRecordKey).(bool)
-		if forced {
+		if forced || (delete && ctx.IsUpgraded(storagetypes.SponsorPaymentProtectionUpgrade)) {
 			isRateLimited := k.IsBucketRateLimited(ctx, bucketInfo.BucketName)
 			if isRateLimited {
 				// if the bucket is rate limited, no need to apply the flow rate since
@@ -462,7 +580,7 @@ func (k Keeper) ChargeViaObjectChange(ctx sdk.Context, bucketInfo *storagetypes.
 				return nil, fmt.Errorf("get bucket bill failed: %s %w", bucketInfo.BucketName, err)
 			}
 
-			err = k.isBucketFlowRateUnderLimit(ctx, sdk.MustAccAddressFromHex(bucketInfo.PaymentAddress), sdk.MustAccAddressFromHex(bucketInfo.Owner), bucketInfo.BucketName, currentBill)
+			err = k.isBucketCommittedRateUnderLimit(ctx, bucketInfo, getTotalOutFlowRate(currentBill.Flows))
 			if err != nil {
 				return nil, err
 			}
@@ -614,7 +732,7 @@ func (k Keeper) ChargeBucketReadStoreFee(ctx sdk.Context, bucketInfo *storagetyp
 			return fmt.Errorf("bucket is rate limited: %s", bucketInfo.BucketName)
 		}
 
-		err := k.isBucketFlowRateUnderLimit(ctx, sdk.MustAccAddressFromHex(bucketInfo.PaymentAddress), sdk.MustAccAddressFromHex(bucketInfo.Owner), bucketInfo.BucketName, bill)
+		err := k.isBucketCommittedRateUnderLimit(ctx, bucketInfo, getTotalOutFlowRate(bill.Flows))
 		if err != nil {
 			return err
 		}

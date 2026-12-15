@@ -4,6 +4,9 @@ import (
 	"github.com/bnb-chain/greenfield/internal/sequence"
 )
 
+// RedundancyCounterUpgrade is activated by a coordinated, configured upgrade plan.
+const RedundancyCounterUpgrade = "redundancy-counter"
+
 const (
 	// ModuleName defines the module name
 	ModuleName = "virtualgroup"

@@ -1,7 +1,9 @@
 package keeper
 
 import (
+	"bytes"
 	"encoding/binary"
+	stderrors "errors"
 	"fmt"
 
 	"cosmossdk.io/errors"
@@ -241,6 +243,9 @@ func (k Keeper) DeleteBucket(ctx sdk.Context, operator sdk.AccAddress, bucketNam
 	if k.isNonEmptyBucket(ctx, bucketName) {
 		return types.ErrBucketNotEmpty
 	}
+	if ctx.IsUpgraded(types.SponsorPaymentProtectionUpgrade) && k.hasBucketReservations(ctx, bucketInfo.Id) {
+		return types.ErrBucketNotEmpty.Wrap("the bucket has pending object fee reservations")
+	}
 
 	// check lvgs
 	internalBucketInfo := k.MustGetInternalBucketInfo(ctx, bucketInfo.Id)
@@ -264,10 +269,14 @@ func (k Keeper) doDeleteBucket(ctx sdk.Context, operator sdk.AccAddress, bucketI
 	store.Delete(types.GetBucketKey(bucketInfo.BucketName))
 	store.Delete(types.GetBucketByIDKey(bucketInfo.Id))
 	store.Delete(types.GetQuotaKey(bucketInfo.Id))
-	store.Delete(types.GetInternalBucketInfoKey(bucketInfo.Id))
+	k.deleteInternalBucketInfo(ctx, bucketInfo.Id)
 	store.Delete(types.GetMigrationBucketKey(bucketInfo.Id))
 	if ctx.IsUpgraded(upgradetypes.Pawnee) {
 		store.Delete(types.GetLockedObjectCountKey(bucketInfo.Id))
+	}
+	if ctx.IsUpgraded(types.SponsorPaymentProtectionUpgrade) {
+		store.Delete(types.GetBucketReservationKey(bucketInfo.Id))
+		store.Delete(types.GetUnreconciledBucketReservationsKey(bucketInfo.Id))
 	}
 	err := k.appendResourceIdForGarbageCollection(ctx, resource.RESOURCE_TYPE_BUCKET, bucketInfo.Id)
 	if err != nil {
@@ -368,7 +377,7 @@ func (k Keeper) ForceDeleteBucket(ctx sdk.Context, bucketId sdkmath.Uint, cap ui
 		}
 
 		if objectStatus == types.OBJECT_STATUS_CREATED {
-			if err = k.UnlockObjectStoreFee(ctx, bucketInfo, &objectInfo); err != nil {
+			if err = k.releaseReconciledReservationOnCleanup(ctx, bucketInfo, &objectInfo, false); err != nil {
 				ctx.Logger().Error("unlock store fee error", "err", err)
 				return false, deleted, err
 			}
@@ -385,8 +394,7 @@ func (k Keeper) ForceDeleteBucket(ctx sdk.Context, bucketId sdkmath.Uint, cap ui
 
 			// if an object is updating, also need to unlock the shadowObject fee
 			if objectInfo.IsUpdating {
-				shadowObjectInfo := k.MustGetShadowObjectInfo(ctx, bucketInfo.BucketName, objectInfo.ObjectName)
-				err = k.UnlockShadowObjectFeeAndDeleteShadowObjectInfo(ctx, bucketInfo, shadowObjectInfo, objectInfo.ObjectName)
+				err = k.releaseReconciledReservationOnCleanup(ctx, bucketInfo, &objectInfo, true)
 				if err != nil {
 					return false, deleted, err
 				}
@@ -398,6 +406,11 @@ func (k Keeper) ForceDeleteBucket(ctx sdk.Context, bucketId sdkmath.Uint, cap ui
 			return false, deleted, err
 		}
 		deleted++
+	}
+
+	// Count bucket finalization against the same budget as deleting objects.
+	if ctx.IsUpgraded(types.DiscontinuedBucketAccountingUpgrade) && deleted == cap {
+		return false, deleted, nil
 	}
 
 	if !iter.Valid() {
@@ -474,8 +487,12 @@ func (k Keeper) UpdateBucketInfo(ctx sdk.Context, operator sdk.AccAddress, bucke
 			return err
 		}
 
-		if ctx.IsUpgraded(upgradetypes.Pawnee) {
-			if !paymentAcc.Equals(sdk.MustAccAddressFromHex(bucketInfo.PaymentAddress)) && k.GetLockedObjectCount(ctx, bucketInfo.Id) != 0 {
+		if !paymentAcc.Equals(sdk.MustAccAddressFromHex(bucketInfo.PaymentAddress)) {
+			if ctx.IsUpgraded(types.SponsorPaymentProtectionUpgrade) {
+				if k.hasBucketReservations(ctx, bucketInfo.Id) {
+					return types.ErrUpdatePaymentAccountFailed.Wrapf("the bucket %s has pending object fee reservations", bucketInfo.BucketName)
+				}
+			} else if ctx.IsUpgraded(upgradetypes.Pawnee) && k.GetLockedObjectCount(ctx, bucketInfo.Id) != 0 {
 				return types.ErrUpdatePaymentAccountFailed.Wrapf("The bucket %s has unseald objects", bucketInfo.BucketName)
 			}
 		}
@@ -874,6 +891,9 @@ func (k Keeper) SealObject(
 
 	// an object might be set to OBJECT_STATUS_DISCONTINUED
 	if isUpdate && objectInfo.ObjectStatus == types.OBJECT_STATUS_SEALED {
+		if err := k.checkReconciledObjectReservation(ctx, objectInfo.Id); err != nil {
+			return err
+		}
 		internalBucketInfo := k.MustGetInternalBucketInfo(ctx, bucketInfo.Id)
 		err := k.UnChargeObjectStoreFee(ctx, bucketInfo, internalBucketInfo, objectInfo)
 		if err != nil {
@@ -1005,7 +1025,7 @@ func (k Keeper) CancelCreateObject(
 	if ctx.IsUpgraded(upgradetypes.Pawnee) {
 		// check permission, does not include checking the creator
 		effect := k.VerifyObjectPermission(ctx, bucketInfo, objectInfo, operator, permtypes.ACTION_DELETE_OBJECT)
-		if effect != permtypes.EFFECT_ALLOW && !operator.Equals(creator) {
+		if effect != permtypes.EFFECT_ALLOW && !operator.Equals(creator) && !k.canCancelSponsoredReservation(ctx, bucketInfo, operator) {
 			return types.ErrAccessDenied.Wrapf(
 				"The operator(%s) has no DeleteObject permission of the bucket(%s), object(%s)",
 				operator.String(), bucketName, objectName)
@@ -1083,6 +1103,9 @@ func (k Keeper) DeleteObject(
 			operator.String(), bucketName, objectName)
 	}
 	if objectInfo.IsUpdating {
+		if err := k.checkReconciledObjectReservation(ctx, objectInfo.Id); err != nil {
+			return err
+		}
 		shadowObjectInfo := k.MustGetShadowObjectInfo(ctx, bucketInfo.BucketName, objectInfo.ObjectName)
 		err := k.UnlockShadowObjectFeeAndDeleteShadowObjectInfo(ctx, bucketInfo, shadowObjectInfo, objectInfo.ObjectName)
 		if err != nil {
@@ -1111,7 +1134,16 @@ func (k Keeper) doDeleteObject(ctx sdk.Context, operator sdk.AccAddress, bucketI
 	bbz := k.cdc.MustMarshal(bucketInfo)
 	store.Set(types.GetBucketByIDKey(bucketInfo.Id), bbz)
 
-	store.Delete(types.GetObjectKey(bucketInfo.BucketName, objectInfo.ObjectName))
+	nameKey := types.GetObjectKey(bucketInfo.BucketName, objectInfo.ObjectName)
+	if ctx.IsUpgraded(types.SponsorPaymentProtectionUpgrade) {
+		canonicalID := store.Get(nameKey)
+		if canonicalID != nil && k.objectSeq.DecodeSequence(canonicalID).Equal(objectInfo.Id) {
+			store.Delete(nameKey)
+		}
+		store.Delete(types.GetUnreconciledObjectReservationKey(objectInfo.Id))
+	} else {
+		store.Delete(nameKey)
+	}
 	store.Delete(types.GetObjectByIDKey(objectInfo.Id))
 
 	// when object was not sealed, the lvg id is 0 by default.
@@ -1156,7 +1188,7 @@ func (k Keeper) ForceDeleteObject(ctx sdk.Context, objectId sdkmath.Uint) error 
 
 	spInState := k.MustGetPrimarySPForBucket(ctx, bucketInfo)
 	if objectStatus == types.OBJECT_STATUS_CREATED {
-		err := k.UnlockObjectStoreFee(ctx, bucketInfo, objectInfo)
+		err := k.releaseReconciledReservationOnCleanup(ctx, bucketInfo, objectInfo, false)
 		if err != nil {
 			ctx.Logger().Error("unlock store fee error", "err", err)
 			return err
@@ -1175,8 +1207,7 @@ func (k Keeper) ForceDeleteObject(ctx sdk.Context, objectId sdkmath.Uint) error 
 
 		// if an object is updating, also need to unlock the shadowObject fee
 		if objectInfo.IsUpdating {
-			shadowObjectInfo := k.MustGetShadowObjectInfo(ctx, bucketInfo.BucketName, objectInfo.ObjectName)
-			err = k.UnlockShadowObjectFeeAndDeleteShadowObjectInfo(ctx, bucketInfo, shadowObjectInfo, objectInfo.ObjectName)
+			err = k.releaseReconciledReservationOnCleanup(ctx, bucketInfo, objectInfo, true)
 			if err != nil {
 				return err
 			}
@@ -1206,6 +1237,9 @@ func (k Keeper) CopyObject(
 	dstBucketInfo, found := k.GetBucketInfo(ctx, dstBucketName)
 	if !found {
 		return sdkmath.ZeroUint(), errors.Wrapf(types.ErrNoSuchBucket, "dst bucket name (%s)", dstBucketName)
+	}
+	if ctx.IsUpgraded(types.SponsorPaymentProtectionUpgrade) && store.Has(types.GetObjectKey(dstBucketName, dstObjectName)) {
+		return sdkmath.ZeroUint(), types.ErrObjectAlreadyExists
 	}
 
 	dstPrimarySP := k.MustGetPrimarySPForBucket(ctx, dstBucketInfo)
@@ -1248,6 +1282,21 @@ func (k Keeper) CopyObject(
 		err = k.VerifySP(ctx, dstPrimarySP, operator)
 		if err != nil {
 			return sdkmath.ZeroUint(), err
+		}
+	}
+
+	dstObjectKey := types.GetObjectKey(dstBucketName, dstObjectName)
+	if ctx.IsUpgraded(gnfdtypes.CopyObjectAuthorizationUpgrade) {
+		verifyOpts := &permtypes.VerifyOptions{WantedSize: &srcObjectInfo.PayloadSize}
+		effect := k.VerifyBucketPermission(ctx, dstBucketInfo, operator, permtypes.ACTION_CREATE_OBJECT, verifyOpts)
+		if effect != permtypes.EFFECT_ALLOW {
+			return sdkmath.ZeroUint(), types.ErrAccessDenied.Wrapf(
+				"The operator(%s) has no CreateObject permission of the destination bucket(%s)",
+				operator.String(), dstBucketName,
+			)
+		}
+		if store.Has(dstObjectKey) {
+			return sdkmath.ZeroUint(), types.ErrObjectAlreadyExists
 		}
 	}
 
@@ -1296,7 +1345,7 @@ func (k Keeper) CopyObject(
 	}
 
 	obz := k.cdc.MustMarshal(&objectInfo)
-	store.Set(types.GetObjectKey(dstBucketName, dstObjectName), k.objectSeq.EncodeSequence(objectInfo.Id))
+	store.Set(dstObjectKey, k.objectSeq.EncodeSequence(objectInfo.Id))
 	store.Set(types.GetObjectByIDKey(objectInfo.Id), obz)
 
 	if err := ctx.EventManager().EmitTypedEvents(&types.EventCopyObject{
@@ -1341,6 +1390,9 @@ func (k Keeper) RejectSealObject(ctx sdk.Context, operator sdk.AccAddress, bucke
 	}
 	forUpdate := objectInfo.IsUpdating
 	if forUpdate {
+		if err := k.checkReconciledObjectReservation(ctx, objectInfo.Id); err != nil {
+			return err
+		}
 		shadowObjectInfo := k.MustGetShadowObjectInfo(ctx, bucketName, objectName)
 		err := k.UnlockShadowObjectFeeAndDeleteShadowObjectInfo(ctx, bucketInfo, shadowObjectInfo, objectName)
 		if err != nil {
@@ -1948,32 +2000,53 @@ func (k Keeper) DeleteDiscontinueBucketsUntil(ctx sdk.Context, timestamp int64, 
 	iterator := store.Iterator(types.DiscontinueBucketIdsPrefix, storetypes.InclusiveEndBytes(key))
 	defer iterator.Close()
 
+	quarantineEnabled := ctx.IsUpgraded(types.DiscontinuedBucketAccountingUpgrade)
+	remaining := maxToDelete
 	deleted := uint64(0)
-	for ; iterator.Valid(); iterator.Next() {
-		if deleted >= maxToDelete {
-			break
-		}
+	for ; iterator.Valid() && remaining > 0; iterator.Next() {
 		var ids types.Ids
 		k.cdc.MustUnmarshal(iterator.Value(), &ids)
 
 		left := make([]types.Uint, 0)
 		for _, id := range ids.Id {
-			if deleted >= maxToDelete {
+			if remaining == 0 {
 				left = append(left, id)
 				continue
 			}
 
-			bucketDeleted, objectDeleted, err := k.ForceDeleteBucket(ctx, id, maxToDelete-deleted)
-			if err != nil {
-				ctx.Logger().Error("force delete bucket error", "err", err, "id", id, "height", ctx.BlockHeight())
-				return deleted, err
+			deleteCtx := ctx
+			var commit func()
+			if quarantineEnabled {
+				deleteCtx, commit = ctx.CacheContext()
 			}
-			deleted = deleted + objectDeleted
 
+			bucketDeleted, objectDeleted, err := k.ForceDeleteBucket(deleteCtx, id, remaining)
+			if err != nil {
+				if !quarantineEnabled || !stderrors.Is(err, errBucketHasStoreCharges) {
+					ctx.Logger().Error("force delete bucket error", "err", err, "id", id, "height", ctx.BlockHeight())
+					return deleted, err
+				}
+
+				// Discard the failed batch and save the original due time for accounting repair.
+				dueTime := bytes.Clone(iterator.Key()[len(types.DiscontinueBucketIdsPrefix):])
+				store.Set(types.GetQuarantinedDiscontinueBucketKey(id), dueTime)
+				ctx.Logger().Error("discontinued bucket quarantined for accounting repair", "err", err, "id", id, "height", ctx.BlockHeight())
+				remaining -= objectDeleted + 1
+				continue
+			}
+			if commit != nil {
+				commit()
+			}
+
+			deleted += objectDeleted
+			remaining -= objectDeleted
 			if !bucketDeleted {
 				left = append(left, id)
 			} else {
 				deleted++
+				if remaining > 0 {
+					remaining--
+				}
 			}
 		}
 		if len(left) > 0 {
@@ -2455,9 +2528,23 @@ func (k Keeper) GetInternalBucketInfo(ctx sdk.Context, bucketID sdkmath.Uint) (*
 
 func (k Keeper) SetInternalBucketInfo(ctx sdk.Context, bucketID sdkmath.Uint, internalBucketInfo *types.InternalBucketInfo) {
 	store := ctx.KVStore(k.storeKey)
-
+	key := types.GetInternalBucketInfoKey(bucketID)
 	bz := k.cdc.MustMarshal(internalBucketInfo)
-	store.Set(types.GetInternalBucketInfoKey(bucketID), bz)
+	if store.Has(types.GVGReferenceIndexReadyKey) {
+		previous, _ := k.GetInternalBucketInfo(ctx, bucketID)
+		updateGVGReferences(store, key[len(types.InternalBucketInfoPrefix):], previous, internalBucketInfo)
+	}
+	store.Set(key, bz)
+}
+
+func (k Keeper) deleteInternalBucketInfo(ctx sdk.Context, bucketID sdkmath.Uint) {
+	store := ctx.KVStore(k.storeKey)
+	key := types.GetInternalBucketInfoKey(bucketID)
+	if store.Has(types.GVGReferenceIndexReadyKey) {
+		previous, _ := k.GetInternalBucketInfo(ctx, bucketID)
+		updateGVGReferences(store, key[len(types.InternalBucketInfoPrefix):], previous, nil)
+	}
+	store.Delete(key)
 }
 
 func (k Keeper) fromSpMaintenanceAcct(sp *sptypes.StorageProvider, operatorAddr sdk.AccAddress) bool {
@@ -2651,6 +2738,23 @@ func (k Keeper) UpdateObjectContent(
 	}
 	nextVersion := objectInfo.Version + 1
 
+	if payloadSize > 0 && ctx.IsUpgraded(types.SponsorPaymentProtectionUpgrade) {
+		internalBucketInfo := k.MustGetInternalBucketInfo(ctx, bucketInfo.Id)
+		timeToPay, err := k.remainingObjectReserveTime(ctx, internalBucketInfo.PriceTime, objectInfo)
+		if err != nil {
+			return err
+		}
+		if timeToPay > 0 {
+			chargeSize, err := k.GetObjectChargeSize(ctx, objectInfo.PayloadSize, objectInfo.GetLatestUpdatedTime())
+			if err != nil {
+				return err
+			}
+			if _, err = k.shouldChargeEarlyDeletionFee(ctx, bucketInfo, internalBucketInfo, objectInfo, chargeSize, timeToPay); err != nil {
+				return err
+			}
+		}
+	}
+
 	if payloadSize == 0 {
 		internalBucketInfo := k.MustGetInternalBucketInfo(ctx, bucketInfo.Id)
 		if ctx.IsUpgraded(upgradetypes.Taiga) {
@@ -2738,15 +2842,26 @@ func (k Keeper) CancelUpdateObjectContent(
 	if !objectInfo.IsUpdating {
 		return types.ErrObjectIsNotUpdating
 	}
-	shadowObjectInfo := k.MustGetShadowObjectInfo(ctx, bucketName, objectName)
-	err := k.UnlockShadowObjectFeeAndDeleteShadowObjectInfo(ctx, bucketInfo, shadowObjectInfo, objectName)
-	if err != nil {
+	if err := k.checkReconciledObjectReservation(ctx, objectInfo.Id); err != nil {
 		return err
 	}
+	shadowObjectInfo := k.MustGetShadowObjectInfo(ctx, bucketName, objectName)
+	protected := ctx.IsUpgraded(types.SponsorPaymentProtectionUpgrade)
+	if !protected {
+		if err := k.UnlockShadowObjectFeeAndDeleteShadowObjectInfo(ctx, bucketInfo, shadowObjectInfo, objectName); err != nil {
+			return err
+		}
+	}
+
 	updater := sdk.MustAccAddressFromHex(shadowObjectInfo.Operator)
 	owner := sdk.MustAccAddressFromHex(objectInfo.Owner)
-	if !operator.Equals(owner) && !operator.Equals(updater) {
+	if !operator.Equals(owner) && !operator.Equals(updater) && !k.canCancelSponsoredReservation(ctx, bucketInfo, operator) {
 		return errors.Wrapf(types.ErrAccessDenied, "Only allowed owner/updater to do cancel update object")
+	}
+	if protected {
+		if err := k.UnlockShadowObjectFeeAndDeleteShadowObjectInfo(ctx, bucketInfo, shadowObjectInfo, objectName); err != nil {
+			return err
+		}
 	}
 
 	objectInfo.IsUpdating = false

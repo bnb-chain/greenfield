@@ -138,6 +138,15 @@ func (k Keeper) DeleteGVG(ctx sdk.Context, primarySp *sptypes.StorageProvider, g
 		return types.ErrGVGNotEmpty.Wrap("The virtual payment account still not empty")
 	}
 
+	// An LVG can reference a GVG with zero payload size and no payment netflow.
+	hasReferences, err := k.storageKeeper.HasGVGReferences(ctx, gvgID)
+	if err != nil {
+		return err
+	}
+	if hasReferences {
+		return types.ErrGVGNotEmpty.Wrap("GVG is still referenced by local virtual groups")
+	}
+
 	if ctx.IsUpgraded(upgradetypes.Prairie) {
 		// Settle any remaining balance before deletion to prevent fund lockup
 		gvgPaymentAddr := sdk.MustAccAddressFromHex(gvg.VirtualPaymentAddress)
@@ -181,6 +190,13 @@ func (k Keeper) DeleteGVG(ctx sdk.Context, primarySp *sptypes.StorageProvider, g
 	stat.PrimaryCount--
 	k.SetGVGStatisticsWithSP(ctx, stat)
 
+	if ctx.IsUpgraded(types.RedundancyCounterUpgrade) && hasPrimarySecondaryOverlap(gvg) {
+		primaryStat := k.MustGetGVGStatisticsWithinSP(ctx, gvg.PrimarySpId)
+		if primaryStat.BreakRedundancyReqmtGvgCount > 0 {
+			primaryStat.BreakRedundancyReqmtGvgCount--
+		}
+		k.SetGVGStatisticsWithSP(ctx, primaryStat)
+	}
 	for _, secondarySPID := range gvg.SecondarySpIds {
 		gvgStatisticsWithinSP := k.MustGetGVGStatisticsWithinSP(ctx, secondarySPID)
 		gvgStatisticsWithinSP.SecondaryCount--
@@ -320,6 +336,9 @@ func (k Keeper) GetAvailableStakingTokens(ctx sdk.Context, gvg *types.GlobalVirt
 }
 
 func (k Keeper) SwapAsPrimarySP(ctx sdk.Context, primarySP, successorSP *sptypes.StorageProvider, familyID uint32, swapIn bool) error {
+	if ctx.IsUpgraded(types.RedundancyCounterUpgrade) && primarySP.Id == successorSP.Id {
+		return types.ErrSwapOutFailed.Wrap("primary and successor must be different SPs")
+	}
 	family, found := k.GetGVGFamily(ctx, familyID)
 	if !found {
 		return types.ErrGVGFamilyNotExist
@@ -350,6 +369,12 @@ func (k Keeper) SwapAsPrimarySP(ctx sdk.Context, primarySP, successorSP *sptypes
 			}
 			return types.ErrSwapOutFailed.Wrapf(
 				"the primary id (%d) in global virtual group is not match the primary sp id (%d)", gvg.PrimarySpId, primarySP.Id)
+		}
+		// Moving the primary role also resolves any overlap owned by the old primary.
+		if ctx.IsUpgraded(types.RedundancyCounterUpgrade) && hasPrimarySecondaryOverlap(gvg) {
+			if srcStat.BreakRedundancyReqmtGvgCount > 0 {
+				srcStat.BreakRedundancyReqmtGvgCount--
+			}
 		}
 		for _, secondarySPID := range gvg.SecondarySpIds {
 			if secondarySPID == successorSP.Id {
@@ -450,6 +475,9 @@ func (k Keeper) SwapOutAsSecondarySP(ctx sdk.Context, secondarySP, successorSP *
 	successor, found := k.GetGVGStatisticsWithinSP(ctx, successorSP.Id)
 	if !found {
 		successor = &types.GVGStatisticsWithinSP{StorageProviderId: successorSP.Id}
+	}
+	if ctx.IsUpgraded(types.RedundancyCounterUpgrade) && secondarySP.Id == gvg.PrimarySpId && !hasPrimarySecondaryOverlap(gvg) && origin.BreakRedundancyReqmtGvgCount > 0 {
+		origin.BreakRedundancyReqmtGvgCount--
 	}
 	origin.SecondaryCount--
 	successor.SecondaryCount++
@@ -993,7 +1021,8 @@ func (k Keeper) completeSwapInGVG(ctx sdk.Context, successorSPID, targetSecondar
 	if !found {
 		successor = &types.GVGStatisticsWithinSP{StorageProviderId: successorSPID}
 	}
-	if targetSecondarySPID == gvg.PrimarySpId {
+	if targetSecondarySPID == gvg.PrimarySpId && (!ctx.IsUpgraded(types.RedundancyCounterUpgrade) ||
+		(!hasPrimarySecondaryOverlap(gvg) && origin.BreakRedundancyReqmtGvgCount > 0)) {
 		origin.BreakRedundancyReqmtGvgCount--
 	}
 	origin.SecondaryCount--

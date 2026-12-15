@@ -2,6 +2,7 @@ package types
 
 import (
 	"regexp"
+	"slices"
 	"time"
 
 	"cosmossdk.io/math"
@@ -17,6 +18,9 @@ type (
 	Int  = math.Int
 	Uint = math.Uint
 )
+
+// PolicyStatementValidationUpgrade enables cross-chain admission checks and safe evaluation of existing statements.
+const PolicyStatementValidationUpgrade = "policy-statement-validation"
 
 type VerifyOptions struct {
 	Resource   string
@@ -86,6 +90,15 @@ var (
 // 2. if there is an explicit Allowed, record the flag and continue execution;
 // 3. after all statements have been checked, if the flag is true, return EFFECT_ALLOW; otherwise return EFFECT_UNSPECIFIED.
 func (p *Policy) Eval(action ActionType, blockTime time.Time, opts *VerifyOptions) (Effect, *Policy) {
+	return p.eval(action, blockTime, opts, false)
+}
+
+// EvalWithResourceValidation denies applicable statements with invalid resource patterns already in state.
+func (p *Policy) EvalWithResourceValidation(action ActionType, blockTime time.Time, opts *VerifyOptions) (Effect, *Policy) {
+	return p.eval(action, blockTime, opts, true)
+}
+
+func (p *Policy) eval(action ActionType, blockTime time.Time, opts *VerifyOptions, validateResources bool) (Effect, *Policy) {
 	// 1. the policy is expired, need delete
 	if p.ExpirationTime != nil && p.ExpirationTime.Before(blockTime) {
 		// Notice: We do not actively delete policies that expire for users.
@@ -98,7 +111,7 @@ func (p *Policy) Eval(action ActionType, blockTime time.Time, opts *VerifyOption
 		if s.ExpirationTime != nil && s.ExpirationTime.Before(blockTime) {
 			continue
 		}
-		e, updatedStatement := s.Eval(action, opts)
+		e, updatedStatement := s.eval(action, opts, validateResources)
 		// statement need to be updated
 		if updatedStatement != nil {
 			updated = true
@@ -129,6 +142,10 @@ func NewMemberStatement() *Statement {
 
 }
 func (s *Statement) Eval(action ActionType, opts *VerifyOptions) (Effect, *Statement) {
+	return s.eval(action, opts, false)
+}
+
+func (s *Statement) eval(action ActionType, opts *VerifyOptions, validateResources bool) (Effect, *Statement) {
 	// If 'resource' is not nil, it implies that the user intends to access a sub-resource, which would
 	// be specified in 's.Resources'. Therefore, if the sub-resource in the statement is nil, we will ignore this statement.
 	if opts != nil && opts.Resource != "" && s.Resources == nil {
@@ -139,14 +156,24 @@ func (s *Statement) Eval(action ActionType, opts *VerifyOptions) (Effect, *State
 	if opts != nil && opts.Resource != "" && s.Resources != nil {
 		isMatch := false
 		for _, res := range s.Resources {
-			reg := regexp.MustCompile(res)
-			if reg == nil {
-				continue
+			var reg *regexp.Regexp
+			if validateResources {
+				var err error
+				reg, err = regexp.Compile(res)
+				if err != nil {
+					if slices.Contains(s.Actions, action) || slices.Contains(s.Actions, ACTION_TYPE_ALL) {
+						return EFFECT_DENY, nil
+					}
+					return EFFECT_UNSPECIFIED, nil
+				}
+			} else {
+				reg = regexp.MustCompile(res)
 			}
-			matchRes := reg.MatchString(opts.Resource)
-			if matchRes {
-				isMatch = matchRes
-				break
+			if reg.MatchString(opts.Resource) {
+				isMatch = true
+				if !validateResources {
+					break
+				}
 			}
 		}
 		if !isMatch {
