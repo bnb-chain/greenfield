@@ -29,6 +29,7 @@ type TestSuite struct {
 	suite.Suite
 
 	cdc           codec.Codec
+	storeKey      storetypes.StoreKey
 	storageKeeper *keeper.Keeper
 
 	accountKeeper      *types.MockAccountKeeper
@@ -82,6 +83,7 @@ func (s *TestSuite) SetupTest() {
 	)
 
 	s.cdc = encCfg.Codec
+	s.storeKey = key
 	s.accountKeeper = accountKeeper
 	s.spKeeper = spKeeper
 	s.permissionKeeper = permissionKeeper

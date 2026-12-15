@@ -1,7 +1,9 @@
 package keeper
 
 import (
+	"bytes"
 	"encoding/binary"
+	stderrors "errors"
 	"fmt"
 
 	"cosmossdk.io/errors"
@@ -404,6 +406,11 @@ func (k Keeper) ForceDeleteBucket(ctx sdk.Context, bucketId sdkmath.Uint, cap ui
 			return false, deleted, err
 		}
 		deleted++
+	}
+
+	// Count bucket finalization against the same budget as deleting objects.
+	if ctx.IsUpgraded(types.DiscontinuedBucketAccountingUpgrade) && deleted == cap {
+		return false, deleted, nil
 	}
 
 	if !iter.Valid() {
@@ -1978,32 +1985,53 @@ func (k Keeper) DeleteDiscontinueBucketsUntil(ctx sdk.Context, timestamp int64, 
 	iterator := store.Iterator(types.DiscontinueBucketIdsPrefix, storetypes.InclusiveEndBytes(key))
 	defer iterator.Close()
 
+	quarantineEnabled := ctx.IsUpgraded(types.DiscontinuedBucketAccountingUpgrade)
+	remaining := maxToDelete
 	deleted := uint64(0)
-	for ; iterator.Valid(); iterator.Next() {
-		if deleted >= maxToDelete {
-			break
-		}
+	for ; iterator.Valid() && remaining > 0; iterator.Next() {
 		var ids types.Ids
 		k.cdc.MustUnmarshal(iterator.Value(), &ids)
 
 		left := make([]types.Uint, 0)
 		for _, id := range ids.Id {
-			if deleted >= maxToDelete {
+			if remaining == 0 {
 				left = append(left, id)
 				continue
 			}
 
-			bucketDeleted, objectDeleted, err := k.ForceDeleteBucket(ctx, id, maxToDelete-deleted)
-			if err != nil {
-				ctx.Logger().Error("force delete bucket error", "err", err, "id", id, "height", ctx.BlockHeight())
-				return deleted, err
+			deleteCtx := ctx
+			var commit func()
+			if quarantineEnabled {
+				deleteCtx, commit = ctx.CacheContext()
 			}
-			deleted = deleted + objectDeleted
 
+			bucketDeleted, objectDeleted, err := k.ForceDeleteBucket(deleteCtx, id, remaining)
+			if err != nil {
+				if !quarantineEnabled || !stderrors.Is(err, errBucketHasStoreCharges) {
+					ctx.Logger().Error("force delete bucket error", "err", err, "id", id, "height", ctx.BlockHeight())
+					return deleted, err
+				}
+
+				// Discard the failed batch and save the original due time for accounting repair.
+				dueTime := bytes.Clone(iterator.Key()[len(types.DiscontinueBucketIdsPrefix):])
+				store.Set(types.GetQuarantinedDiscontinueBucketKey(id), dueTime)
+				ctx.Logger().Error("discontinued bucket quarantined for accounting repair", "err", err, "id", id, "height", ctx.BlockHeight())
+				remaining -= objectDeleted + 1
+				continue
+			}
+			if commit != nil {
+				commit()
+			}
+
+			deleted += objectDeleted
+			remaining -= objectDeleted
 			if !bucketDeleted {
 				left = append(left, id)
 			} else {
 				deleted++
+				if remaining > 0 {
+					remaining--
+				}
 			}
 		}
 		if len(left) > 0 {
