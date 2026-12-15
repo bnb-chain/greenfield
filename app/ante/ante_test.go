@@ -2,7 +2,6 @@ package ante_test
 
 import (
 	"encoding/hex"
-	"fmt"
 
 	sdkmath "cosmossdk.io/math"
 	"github.com/cosmos/cosmos-sdk/crypto/keys/eth/ethsecp256k1"
@@ -14,13 +13,11 @@ import (
 )
 
 func (suite *AnteTestSuite) TestAnteHandler() {
-	privKey, err := keys.NewPrivateKeyManager(test.TEST_PRIVATE_KEY)
-	pubKey := privKey.PubKey()
-	addr := privKey.GetAddr()
+	raw, err := ethsecp256k1.GenPrivKey()
 	suite.Require().NoError(err)
-	fmt.Println("Sender Private Key: ", privKey.String())
-	fmt.Printf("Sender Public Key: %x\n", pubKey.Bytes())
-	fmt.Printf("Sender Address: %s\n", addr.String())
+	privKey, err := keys.NewPrivateKeyManager(hex.EncodeToString(raw.Bytes()))
+	suite.Require().NoError(err)
+	addr := privKey.GetAddr()
 
 	setup := func() {
 		suite.SetupTest()

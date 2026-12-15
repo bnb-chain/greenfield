@@ -13,13 +13,11 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/bnb-chain/greenfield/sdk/client/test"
-	"github.com/bnb-chain/greenfield/sdk/keys"
 	"github.com/bnb-chain/greenfield/sdk/types"
 )
 
 func TestSendTokenSucceedWithSimulatedGas(t *testing.T) {
-	km, err := keys.NewPrivateKeyManager(test.TEST_PRIVATE_KEY)
-	assert.NoError(t, err)
+	km := localIntegrationSigner(t)
 	gnfdCli, err := NewGreenfieldClient(test.TEST_RPC_ADDR, test.TEST_CHAIN_ID, WithKeyManager(km))
 	assert.NoError(t, err)
 	to, err := sdk.AccAddressFromHexUnsafe(test.TEST_ADDR)
@@ -32,8 +30,7 @@ func TestSendTokenSucceedWithSimulatedGas(t *testing.T) {
 }
 
 func TestSendTokenWithTxOptionSucceed(t *testing.T) {
-	km, err := keys.NewPrivateKeyManager(test.TEST_PRIVATE_KEY)
-	assert.NoError(t, err)
+	km := localIntegrationSigner(t)
 	gnfdCli, err := NewGreenfieldClient(test.TEST_RPC_ADDR, test.TEST_CHAIN_ID, WithKeyManager(km))
 	assert.NoError(t, err)
 	to, err := sdk.AccAddressFromHexUnsafe(test.TEST_ADDR)
@@ -59,8 +56,7 @@ func TestSendTokenWithTxOptionSucceed(t *testing.T) {
 }
 
 func TestErrorOutWhenGasInfoNotFullProvided(t *testing.T) {
-	km, err := keys.NewPrivateKeyManager(test.TEST_PRIVATE_KEY)
-	assert.NoError(t, err)
+	km := localIntegrationSigner(t)
 	gnfdCli, err := NewGreenfieldClient(test.TEST_RPC_ADDR, test.TEST_CHAIN_ID, WithKeyManager(km))
 	assert.NoError(t, err)
 	to, err := sdk.AccAddressFromHexUnsafe(test.TEST_ADDR)
@@ -80,8 +76,7 @@ func TestErrorOutWhenGasInfoNotFullProvided(t *testing.T) {
 }
 
 func TestSimulateTx(t *testing.T) {
-	km, err := keys.NewPrivateKeyManager(test.TEST_PRIVATE_KEY)
-	assert.NoError(t, err)
+	km := localIntegrationSigner(t)
 	gnfdCli, err := NewGreenfieldClient(test.TEST_RPC_ADDR, test.TEST_CHAIN_ID, WithKeyManager(km))
 	assert.NoError(t, err)
 	to, err := sdk.AccAddressFromHexUnsafe(test.TEST_ADDR)
@@ -93,8 +88,7 @@ func TestSimulateTx(t *testing.T) {
 }
 
 func TestSendTokenWithCustomizedNonce(t *testing.T) {
-	km, err := keys.NewPrivateKeyManager(test.TEST_PRIVATE_KEY)
-	assert.NoError(t, err)
+	km := localIntegrationSigner(t)
 	gnfdCli, err := NewGreenfieldClient(test.TEST_RPC_ADDR, test.TEST_CHAIN_ID, WithKeyManager(km))
 	assert.NoError(t, err)
 	to, err := sdk.AccAddressFromHexUnsafe(test.TEST_ADDR)
@@ -120,8 +114,7 @@ func TestSendTokenWithCustomizedNonce(t *testing.T) {
 }
 
 func TestSendTxWithGrpcConn(t *testing.T) {
-	km, err := keys.NewPrivateKeyManager(test.TEST_PRIVATE_KEY)
-	assert.NoError(t, err)
+	km := localIntegrationSigner(t)
 	gnfdCli, err := NewGreenfieldClient("", test.TEST_CHAIN_ID, WithKeyManager(km), WithGrpcConnectionAndDialOption(test.TEST_GRPC_ADDR, grpc.WithTransportCredentials(insecure.NewCredentials())))
 	assert.NoError(t, err)
 	to, err := sdk.AccAddressFromHexUnsafe(test.TEST_ADDR)
@@ -144,17 +137,13 @@ func TestSendTxWithGrpcConn(t *testing.T) {
 }
 
 func TestSendTokenWithOverrideAccount(t *testing.T) {
+	km2 := localIntegrationSigner(t)
 
 	// which is not being used to send tx
-	km, err := keys.NewPrivateKeyManager("2a3f0f19fbcb057e053696879207324c24f601ab47db92676cc4958ea9089761")
-	assert.NoError(t, err)
+	km := ephemeralIntegrationSigner(t)
 	gnfdCli, err := NewGreenfieldClient(test.TEST_RPC_ADDR, test.TEST_CHAIN_ID, WithKeyManager(km))
 	assert.NoError(t, err)
 
-	km2, err := keys.NewPrivateKeyManager(test.TEST_PRIVATE_KEY)
-	assert.NoError(t, err)
-
-	assert.NoError(t, err)
 	to, err := sdk.AccAddressFromHexUnsafe(test.TEST_ADDR)
 	assert.NoError(t, err)
 	transfer := banktypes.NewMsgSend(km2.GetAddr(), to, sdk.NewCoins(sdk.NewInt64Coin(test.TEST_TOKEN_NAME, 100)))
@@ -178,8 +167,7 @@ func TestSendTokenWithOverrideAccount(t *testing.T) {
 }
 
 func TestSendTXViaWebsocketClient(t *testing.T) {
-	km, err := keys.NewPrivateKeyManager(test.TEST_PRIVATE_KEY)
-	assert.NoError(t, err)
+	km := localIntegrationSigner(t)
 	gnfdCli, err := NewGreenfieldClient(test.TEST_RPC_ADDR, test.TEST_CHAIN_ID, WithKeyManager(km), WithWebSocketClient())
 	assert.NoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
