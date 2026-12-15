@@ -184,6 +184,9 @@ func (k Keeper) DeleteGVG(ctx sdk.Context, primarySp *sptypes.StorageProvider, g
 	for _, secondarySPID := range gvg.SecondarySpIds {
 		gvgStatisticsWithinSP := k.MustGetGVGStatisticsWithinSP(ctx, secondarySPID)
 		gvgStatisticsWithinSP.SecondaryCount--
+		if secondarySPID == gvg.PrimarySpId && gvgStatisticsWithinSP.BreakRedundancyReqmtGvgCount > 0 {
+			gvgStatisticsWithinSP.BreakRedundancyReqmtGvgCount--
+		}
 		k.SetGVGStatisticsWithSP(ctx, gvgStatisticsWithinSP)
 	}
 
@@ -351,6 +354,15 @@ func (k Keeper) SwapAsPrimarySP(ctx sdk.Context, primarySP, successorSP *sptypes
 			return types.ErrSwapOutFailed.Wrapf(
 				"the primary id (%d) in global virtual group is not match the primary sp id (%d)", gvg.PrimarySpId, primarySP.Id)
 		}
+		// Moving the primary role also resolves any overlap owned by the old primary.
+		for _, secondarySPID := range gvg.SecondarySpIds {
+			if secondarySPID == primarySP.Id {
+				if srcStat.BreakRedundancyReqmtGvgCount > 0 {
+					srcStat.BreakRedundancyReqmtGvgCount--
+				}
+				break
+			}
+		}
 		for _, secondarySPID := range gvg.SecondarySpIds {
 			if secondarySPID == successorSP.Id {
 				// the successor SP might have played as secondary SP already in this GVG
@@ -450,6 +462,9 @@ func (k Keeper) SwapOutAsSecondarySP(ctx sdk.Context, secondarySP, successorSP *
 	successor, found := k.GetGVGStatisticsWithinSP(ctx, successorSP.Id)
 	if !found {
 		successor = &types.GVGStatisticsWithinSP{StorageProviderId: successorSP.Id}
+	}
+	if secondarySP.Id == gvg.PrimarySpId && origin.BreakRedundancyReqmtGvgCount > 0 {
+		origin.BreakRedundancyReqmtGvgCount--
 	}
 	origin.SecondaryCount--
 	successor.SecondaryCount++
@@ -993,7 +1008,7 @@ func (k Keeper) completeSwapInGVG(ctx sdk.Context, successorSPID, targetSecondar
 	if !found {
 		successor = &types.GVGStatisticsWithinSP{StorageProviderId: successorSPID}
 	}
-	if targetSecondarySPID == gvg.PrimarySpId {
+	if targetSecondarySPID == gvg.PrimarySpId && origin.BreakRedundancyReqmtGvgCount > 0 {
 		origin.BreakRedundancyReqmtGvgCount--
 	}
 	origin.SecondaryCount--
