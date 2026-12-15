@@ -7,6 +7,7 @@ import (
 	gashubtypes "github.com/cosmos/cosmos-sdk/x/gashub/types"
 	upgradetypes "github.com/cosmos/cosmos-sdk/x/upgrade/types"
 
+	gnfdtypes "github.com/bnb-chain/greenfield/types"
 	bridgemoduletypes "github.com/bnb-chain/greenfield/x/bridge/types"
 	paymentmodule "github.com/bnb-chain/greenfield/x/payment"
 	paymentmodulekeeper "github.com/bnb-chain/greenfield/x/payment/keeper"
@@ -56,6 +57,11 @@ func (app *App) RegisterUpgradeHandlers(chainID string, serverCfg *serverconfig.
 			return app.mm.RunMigrations(ctx, app.configurator, fromVM)
 		})
 	app.registerPolicyStatementValidationUpgradeHandler()
+	app.UpgradeKeeper.SetUpgradeHandler(gnfdtypes.CopyObjectAuthorizationUpgrade,
+		func(ctx sdk.Context, _ upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			return app.mm.RunMigrations(ctx, app.configurator, fromVM)
+		},
+	)
 	return nil
 }
 
