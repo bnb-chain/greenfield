@@ -225,6 +225,19 @@ func (app *PermissionApp) handleCreatePolicySynPackage(ctx sdk.Context, createPo
 		}
 	}
 
+	if ctx.IsUpgraded(permtypes.PolicyStatementValidationUpgrade) {
+		if err := validateCrossChainPolicyStatements(ctx, &policy); err != nil {
+			return sdk.ExecuteResult{
+				Payload: types.CreatePolicyAckPackage{
+					Status:    types.StatusFail,
+					Creator:   createPolicyPackage.Operator,
+					ExtraData: createPolicyPackage.ExtraData,
+				}.MustSerialize(),
+				Err: err,
+			}
+		}
+	}
+
 	app.storageKeeper.NormalizePrincipal(ctx, policy.Principal)
 	err = app.storageKeeper.ValidatePrincipal(ctx, resOwner, policy.Principal)
 	if err != nil {
@@ -258,6 +271,21 @@ func (app *PermissionApp) handleCreatePolicySynPackage(ctx sdk.Context, createPo
 			ExtraData: createPolicyPackage.ExtraData,
 		}.MustSerialize(),
 	}
+}
+
+func validateCrossChainPolicyStatements(ctx sdk.Context, policy *permtypes.Policy) error {
+	for _, statement := range policy.Statements {
+		if statement == nil {
+			return permtypes.ErrInvalidStatement.Wrap("statement cannot be empty")
+		}
+		if err := statement.ValidateBasic(policy.ResourceType); err != nil {
+			return err
+		}
+		if err := statement.ValidateRuntime(ctx, policy.ResourceType); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (app *PermissionApp) getResourceOwner(ctx sdk.Context, policy *permtypes.Policy) (resOwner sdk.AccAddress, err error) {

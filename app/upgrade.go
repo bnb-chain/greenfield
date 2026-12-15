@@ -11,6 +11,7 @@ import (
 	paymentmodule "github.com/bnb-chain/greenfield/x/payment"
 	paymentmodulekeeper "github.com/bnb-chain/greenfield/x/payment/keeper"
 	paymenttypes "github.com/bnb-chain/greenfield/x/payment/types"
+	permissiontypes "github.com/bnb-chain/greenfield/x/permission/types"
 	storagemodulekeeper "github.com/bnb-chain/greenfield/x/storage/keeper"
 	storagemoduletypes "github.com/bnb-chain/greenfield/x/storage/types"
 	virtualgroupmodule "github.com/bnb-chain/greenfield/x/virtualgroup"
@@ -54,6 +55,7 @@ func (app *App) RegisterUpgradeHandlers(chainID string, serverCfg *serverconfig.
 			app.Logger().Info("upgrade to ", plan.Name)
 			return app.mm.RunMigrations(ctx, app.configurator, fromVM)
 		})
+	app.registerPolicyStatementValidationUpgradeHandler()
 	return nil
 }
 
@@ -435,5 +437,13 @@ func (app *App) registerSponsorPaymentProtectionUpgradeHandler() {
 			}
 			write()
 			return versions, nil
+		})
+}
+
+func (app *App) registerPolicyStatementValidationUpgradeHandler() {
+	app.UpgradeKeeper.SetUpgradeHandler(permissiontypes.PolicyStatementValidationUpgrade,
+		func(ctx sdk.Context, plan upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			app.Logger().Info("upgrade to ", plan.Name)
+			return app.mm.RunMigrations(ctx, app.configurator, fromVM)
 		})
 }
