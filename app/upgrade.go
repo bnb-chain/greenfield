@@ -45,6 +45,7 @@ func (app *App) RegisterUpgradeHandlers(chainID string, serverCfg *serverconfig.
 	app.registerSteppeUpgradeHandler()
 	app.registerCerradoUpgradeHandler()
 	app.registerGVGReferenceIndexUpgradeHandler()
+	app.registerRedundancyCounterUpgradeHandler()
 	return nil
 }
 
@@ -433,5 +434,15 @@ func (app *App) registerGVGReferenceIndexUpgradeHandler() {
 		func() error {
 			storageModule.SetConsensusVersion(2)
 			return nil
+		})
+}
+
+// registerRedundancyCounterUpgradeHandler repairs persisted role statistics before
+// enabling the corresponding lifecycle accounting rules.
+func (app *App) registerRedundancyCounterUpgradeHandler() {
+	app.UpgradeKeeper.SetUpgradeHandler(virtualgrouptypes.RedundancyCounterUpgrade,
+		func(ctx sdk.Context, plan upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			app.VirtualgroupKeeper.RebuildGVGRoleStatistics(ctx)
+			return fromVM, nil
 		})
 }
