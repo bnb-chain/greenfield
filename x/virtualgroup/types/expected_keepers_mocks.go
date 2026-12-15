@@ -448,3 +448,18 @@ func (mr *MockStorageKeeperMockRecorder) GetExpectSecondarySPNumForECObject(ctx,
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetExpectSecondarySPNumForECObject", reflect.TypeOf((*MockStorageKeeper)(nil).GetExpectSecondarySPNumForECObject), ctx, time)
 }
+
+// HasGVGReferences mocks base method.
+func (m *MockStorageKeeper) HasGVGReferences(ctx types0.Context, gvgID uint32) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "HasGVGReferences", ctx, gvgID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// HasGVGReferences indicates an expected call of HasGVGReferences.
+func (mr *MockStorageKeeperMockRecorder) HasGVGReferences(ctx, gvgID interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HasGVGReferences", reflect.TypeOf((*MockStorageKeeper)(nil).HasGVGReferences), ctx, gvgID)
+}

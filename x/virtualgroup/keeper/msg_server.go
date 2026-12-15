@@ -81,6 +81,14 @@ func (k msgServer) CreateGlobalVirtualGroup(goCtx context.Context, req *types.Ms
 		return nil, sptypes.ErrStorageProviderNotInService.Wrapf("sp is not in service or in maintenance, status: %s", sp.Status.String())
 	}
 
+	if ctx.IsUpgraded(types.RedundancyCounterUpgrade) {
+		for _, id := range req.SecondarySpIds {
+			if id == sp.Id {
+				return nil, types.ErrDuplicateSecondarySP.Wrap("primary SP cannot also be a secondary SP")
+			}
+		}
+	}
+
 	stat := k.GetOrCreateGVGStatisticsWithinSP(ctx, sp.Id)
 	stat.PrimaryCount++
 	gvgStatisticsWithinSPs = append(gvgStatisticsWithinSPs, stat)

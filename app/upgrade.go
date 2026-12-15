@@ -13,6 +13,7 @@ import (
 	paymentmodulekeeper "github.com/bnb-chain/greenfield/x/payment/keeper"
 	paymenttypes "github.com/bnb-chain/greenfield/x/payment/types"
 	permissiontypes "github.com/bnb-chain/greenfield/x/permission/types"
+	storagemodule "github.com/bnb-chain/greenfield/x/storage"
 	storagemodulekeeper "github.com/bnb-chain/greenfield/x/storage/keeper"
 	storagemoduletypes "github.com/bnb-chain/greenfield/x/storage/types"
 	virtualgroupmodule "github.com/bnb-chain/greenfield/x/virtualgroup"
@@ -62,6 +63,8 @@ func (app *App) RegisterUpgradeHandlers(chainID string, serverCfg *serverconfig.
 			return app.mm.RunMigrations(ctx, app.configurator, fromVM)
 		},
 	)
+	app.registerGVGReferenceIndexUpgradeHandler()
+	app.registerRedundancyCounterUpgradeHandler()
 	return nil
 }
 
@@ -451,5 +454,39 @@ func (app *App) registerPolicyStatementValidationUpgradeHandler() {
 		func(ctx sdk.Context, plan upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
 			app.Logger().Info("upgrade to ", plan.Name)
 			return app.mm.RunMigrations(ctx, app.configurator, fromVM)
+		})
+}
+
+func (app *App) registerGVGReferenceIndexUpgradeHandler() {
+	storageModule := app.mm.Modules[storagemoduletypes.ModuleName].(*storagemodule.AppModule)
+	app.UpgradeKeeper.SetUpgradeHandler(storagemoduletypes.GVGReferenceIndexUpgrade,
+		func(ctx sdk.Context, plan upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			app.Logger().Info("upgrade to ", plan.Name)
+			cacheCtx, commit := ctx.CacheContext()
+			vm, err := app.mm.RunMigrations(cacheCtx, app.configurator, fromVM)
+			if err != nil {
+				if fromVM[storagemoduletypes.ModuleName] < 2 {
+					storageModule.SetConsensusVersion(1)
+				}
+				return nil, err
+			}
+			commit()
+			return vm, nil
+		})
+
+	app.UpgradeKeeper.SetUpgradeInitializer(storagemoduletypes.GVGReferenceIndexUpgrade,
+		func() error {
+			storageModule.SetConsensusVersion(2)
+			return nil
+		})
+}
+
+// registerRedundancyCounterUpgradeHandler repairs persisted role statistics before
+// enabling the corresponding lifecycle accounting rules.
+func (app *App) registerRedundancyCounterUpgradeHandler() {
+	app.UpgradeKeeper.SetUpgradeHandler(virtualgrouptypes.RedundancyCounterUpgrade,
+		func(ctx sdk.Context, plan upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			app.VirtualgroupKeeper.RebuildGVGRoleStatistics(ctx)
+			return fromVM, nil
 		})
 }

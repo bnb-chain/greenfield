@@ -269,7 +269,7 @@ func (k Keeper) doDeleteBucket(ctx sdk.Context, operator sdk.AccAddress, bucketI
 	store.Delete(types.GetBucketKey(bucketInfo.BucketName))
 	store.Delete(types.GetBucketByIDKey(bucketInfo.Id))
 	store.Delete(types.GetQuotaKey(bucketInfo.Id))
-	store.Delete(types.GetInternalBucketInfoKey(bucketInfo.Id))
+	k.deleteInternalBucketInfo(ctx, bucketInfo.Id)
 	store.Delete(types.GetMigrationBucketKey(bucketInfo.Id))
 	if ctx.IsUpgraded(upgradetypes.Pawnee) {
 		store.Delete(types.GetLockedObjectCountKey(bucketInfo.Id))
@@ -2528,9 +2528,23 @@ func (k Keeper) GetInternalBucketInfo(ctx sdk.Context, bucketID sdkmath.Uint) (*
 
 func (k Keeper) SetInternalBucketInfo(ctx sdk.Context, bucketID sdkmath.Uint, internalBucketInfo *types.InternalBucketInfo) {
 	store := ctx.KVStore(k.storeKey)
-
+	key := types.GetInternalBucketInfoKey(bucketID)
 	bz := k.cdc.MustMarshal(internalBucketInfo)
-	store.Set(types.GetInternalBucketInfoKey(bucketID), bz)
+	if store.Has(types.GVGReferenceIndexReadyKey) {
+		previous, _ := k.GetInternalBucketInfo(ctx, bucketID)
+		updateGVGReferences(store, key[len(types.InternalBucketInfoPrefix):], previous, internalBucketInfo)
+	}
+	store.Set(key, bz)
+}
+
+func (k Keeper) deleteInternalBucketInfo(ctx sdk.Context, bucketID sdkmath.Uint) {
+	store := ctx.KVStore(k.storeKey)
+	key := types.GetInternalBucketInfoKey(bucketID)
+	if store.Has(types.GVGReferenceIndexReadyKey) {
+		previous, _ := k.GetInternalBucketInfo(ctx, bucketID)
+		updateGVGReferences(store, key[len(types.InternalBucketInfoPrefix):], previous, nil)
+	}
+	store.Delete(key)
 }
 
 func (k Keeper) fromSpMaintenanceAcct(sp *sptypes.StorageProvider, operatorAddr sdk.AccAddress) bool {

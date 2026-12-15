@@ -48,4 +48,5 @@ type PaymentKeeper interface {
 
 type StorageKeeper interface {
 	GetExpectSecondarySPNumForECObject(ctx sdk.Context, time int64) (res uint32)
+	HasGVGReferences(ctx sdk.Context, gvgID uint32) (bool, error)
 }

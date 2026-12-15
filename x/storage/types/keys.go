@@ -27,13 +27,15 @@ const (
 
 	// DiscontinuedBucketAccountingUpgrade enables isolation of buckets with residual store charges.
 	DiscontinuedBucketAccountingUpgrade = "DiscontinuedBucketAccounting"
+	GVGReferenceIndexUpgrade            = "gvg-reference-index"
 )
 
 type RawID math.Uint
 
 var (
-	ParamsKey                = []byte{0x01}
-	VersionedParamsKeyPrefix = []byte{0x02}
+	ParamsKey                 = []byte{0x01}
+	VersionedParamsKeyPrefix  = []byte{0x02}
+	GVGReferenceIndexReadyKey = []byte{0x03}
 
 	BucketInfoPrefix         = []byte{0x11}
 	ObjectInfoPrefix         = []byte{0x12}
@@ -47,6 +49,7 @@ var (
 	BucketReservationPrefix              = []byte{0x18}
 	UnreconciledBucketReservationsPrefix = []byte{0x19}
 	UnreconciledObjectReservationPrefix  = []byte{0x1a}
+	GVGReferencePrefix                   = []byte{0x1b}
 
 	BucketByIDPrefix = []byte{0x21}
 	ObjectByIDPrefix = []byte{0x22}
@@ -182,6 +185,10 @@ func GetQuotaKey(bucketID math.Uint) []byte {
 func GetInternalBucketInfoKey(bucketID math.Uint) []byte {
 	var seq sequence.Sequence[math.Uint]
 	return append(InternalBucketInfoPrefix, seq.EncodeSequence(bucketID)...)
+}
+
+func GetGVGReferencePrefix(gvgID uint32) []byte {
+	return binary.BigEndian.AppendUint32(append([]byte(nil), GVGReferencePrefix...), gvgID)
 }
 
 func GetLockedObjectCountKey(bucketId math.Uint) []byte {
