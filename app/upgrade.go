@@ -43,6 +43,7 @@ func (app *App) RegisterUpgradeHandlers(chainID string, serverCfg *serverconfig.
 	app.registerTaigaUpgradeHandler()
 	app.registerSteppeUpgradeHandler()
 	app.registerCerradoUpgradeHandler()
+	app.registerRedundancyCounterUpgradeHandler()
 	return nil
 }
 
@@ -407,5 +408,15 @@ func (app *App) registerCerradoUpgradeHandler() {
 		func() error {
 			app.Logger().Info("Init Cerrado upgrade")
 			return nil
+		})
+}
+
+// registerRedundancyCounterUpgradeHandler repairs persisted role statistics before
+// enabling the corresponding lifecycle accounting rules.
+func (app *App) registerRedundancyCounterUpgradeHandler() {
+	app.UpgradeKeeper.SetUpgradeHandler(virtualgrouptypes.RedundancyCounterUpgrade,
+		func(ctx sdk.Context, plan upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			app.VirtualgroupKeeper.RebuildGVGRoleStatistics(ctx)
+			return fromVM, nil
 		})
 }
