@@ -262,11 +262,13 @@ func (k Keeper) ForceSettle(ctx sdk.Context, streamRecord *types.StreamRecord) e
 
 func (k Keeper) AutoSettle(ctx sdk.Context) {
 	currentTimestamp := ctx.BlockTime().Unix()
+	queueUpgrade := ctx.IsUpgraded(types.AutoSettleQueueUpgrade)
 	store := prefix.NewStore(ctx.KVStore(k.storeKey), types.AutoSettleRecordKeyPrefix)
 	iterator := storetypes.KVStorePrefixIterator(store, []byte{})
 	defer iterator.Close()
 
 	count := uint64(0)
+	staleCount := uint64(0)
 	max := k.GetParams(ctx).MaxAutoSettleFlowCount
 	for ; iterator.Valid(); iterator.Next() {
 		if count >= max {
@@ -278,6 +280,16 @@ func (k Keeper) AutoSettle(ctx sdk.Context) {
 			return
 		}
 		streamRecord, found := k.GetStreamRecord(ctx, addr)
+		if queueUpgrade && (!found || record.Timestamp != streamRecord.SettleTimestamp) {
+			// Clean up old keys with a separate budget so valid settlements
+			// can still make progress and each block has bounded cleanup work.
+			if staleCount >= max {
+				return
+			}
+			k.RemoveAutoSettleRecord(ctx, record.Timestamp, addr)
+			staleCount++
+			continue
+		}
 		if !found { // should not happen
 			ctx.Logger().Error("auto settle, stream record not found", "address", record.Addr)
 			continue
@@ -299,7 +311,13 @@ func (k Keeper) AutoSettle(ctx sdk.Context) {
 			}
 		}
 
-		if k.ExistsAutoResumeRecord(ctx, record.Timestamp, addr) { // this check should be cheap usually
+		if queueUpgrade {
+			// A pending resume is keyed by the transaction time stored in CrudTimestamp.
+			_, resuming := k.GetAutoResumeRecord(ctx, streamRecord.CrudTimestamp, addr)
+			if resuming {
+				continue
+			}
+		} else if k.ExistsAutoResumeRecord(ctx, record.Timestamp, addr) {
 			continue //skip the one if the stream account is in resuming
 		}
 
@@ -359,7 +377,11 @@ func (k Keeper) AutoSettle(ctx sdk.Context) {
 				ctx.Logger().Error("should not happen, stream netflow rate is not zero", "address", streamRecord.Account)
 				panic("should not happen")
 			}
-			k.RemoveAutoSettleRecord(ctx, record.Timestamp, addr)
+			settleTimestamp := record.Timestamp
+			if queueUpgrade {
+				settleTimestamp = streamRecord.SettleTimestamp
+			}
+			k.RemoveAutoSettleRecord(ctx, settleTimestamp, addr)
 		}
 
 		k.SetStreamRecord(ctx, streamRecord)
@@ -371,7 +393,8 @@ func (k Keeper) TryResumeStreamRecord(ctx sdk.Context, streamRecord *types.Strea
 		return fmt.Errorf("stream account %s status is not frozen", streamRecord.Account)
 	}
 
-	exists := k.ExistsAutoResumeRecord(ctx, 0, sdk.MustAccAddressFromHex(streamRecord.Account))
+	addr := sdk.MustAccAddressFromHex(streamRecord.Account)
+	exists := k.ExistsAutoResumeRecord(ctx, 0, addr)
 	if exists {
 		return fmt.Errorf("stream account %s status is resuming, please wait", streamRecord.Account)
 	}
@@ -382,9 +405,13 @@ func (k Keeper) TryResumeStreamRecord(ctx sdk.Context, streamRecord *types.Strea
 
 	now := ctx.BlockTime().Unix()
 	totalRate := streamRecord.NetflowRate.Add(streamRecord.FrozenNetflowRate)
+	prevSettleTime := streamRecord.SettleTimestamp
 	streamRecord.StaticBalance = streamRecord.StaticBalance.Add(depositBalance)
 
 	if totalRate.IsZero() && ctx.IsUpgraded(upgradetypes.Savanna) {
+		if ctx.IsUpgraded(types.AutoSettleQueueUpgrade) {
+			k.UpdateAutoSettleRecord(ctx, addr, prevSettleTime, 0)
+		}
 		streamRecord.Status = types.STREAM_ACCOUNT_STATUS_ACTIVE
 		streamRecord.CrudTimestamp = now
 		streamRecord.SettleTimestamp = 0
@@ -399,7 +426,6 @@ func (k Keeper) TryResumeStreamRecord(ctx sdk.Context, streamRecord *types.Strea
 		return nil
 	}
 
-	prevSettleTime := streamRecord.SettleTimestamp
 	streamRecord.SettleTimestamp = now + streamRecord.StaticBalance.Quo(totalRate.Abs()).Int64() - int64(forcedSettleTime)
 	streamRecord.BufferBalance = expectedBalanceToResume
 	streamRecord.StaticBalance = streamRecord.StaticBalance.Sub(expectedBalanceToResume)
@@ -411,7 +437,6 @@ func (k Keeper) TryResumeStreamRecord(ctx sdk.Context, streamRecord *types.Strea
 		streamRecord.NetflowRate = totalRate
 		streamRecord.FrozenNetflowRate = sdkmath.ZeroInt()
 
-		addr := sdk.MustAccAddressFromHex(streamRecord.Account)
 		frozenFlowKey := types.OutFlowKey(addr, types.OUT_FLOW_STATUS_FROZEN, nil)
 		flowStore := prefix.NewStore(ctx.KVStore(k.storeKey), types.OutFlowKeyPrefix)
 		flowIterator := flowStore.Iterator(frozenFlowKey, nil)
@@ -443,9 +468,14 @@ func (k Keeper) TryResumeStreamRecord(ctx sdk.Context, streamRecord *types.Strea
 		}
 
 		k.SetStreamRecord(ctx, streamRecord)
-		k.UpdateAutoSettleRecord(ctx, sdk.MustAccAddressFromHex(streamRecord.Account), prevSettleTime, streamRecord.SettleTimestamp)
+		k.UpdateAutoSettleRecord(ctx, addr, prevSettleTime, streamRecord.SettleTimestamp)
 		return nil
 	} else { //enqueue for resume in end block
+		if ctx.IsUpgraded(types.AutoSettleQueueUpgrade) {
+			// AutoResume schedules settlement after the account becomes active.
+			k.UpdateAutoSettleRecord(ctx, addr, prevSettleTime, 0)
+		}
+
 		k.SetStreamRecord(ctx, streamRecord)
 		k.SetAutoResumeRecord(ctx, &types.AutoResumeRecord{
 			Timestamp: now,

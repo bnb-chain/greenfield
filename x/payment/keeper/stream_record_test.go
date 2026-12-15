@@ -80,7 +80,7 @@ func TestTryResumeStreamRecord_ResumeInOneBlock(t *testing.T) {
 
 func TestTryResumeStreamRecord_ResumeInMultipleBlocks(t *testing.T) {
 	keeper, ctx, _ := makePaymentKeeper(t)
-	ctx = ctx.WithBlockTime(time.Now())
+	ctx = withAutoSettleQueueUpgrade(ctx.WithBlockTime(time.Now()))
 
 	// resume account in multiple blocks
 	params := keeper.GetParams(ctx)
@@ -98,8 +98,14 @@ func TestTryResumeStreamRecord_ResumeInMultipleBlocks(t *testing.T) {
 		NetflowRate:       sdkmath.NewInt(0),
 		FrozenNetflowRate: rate.Neg(),
 		OutFlowCount:      3,
+		SettleTimestamp:   ctx.BlockTime().Unix() - 1,
 	}
 	keeper.SetStreamRecord(ctx, streamRecord)
+	previousSettle := types.AutoSettleRecord{
+		Timestamp: streamRecord.SettleTimestamp,
+		Addr:      user.String(),
+	}
+	keeper.SetAutoSettleRecord(ctx, &previousSettle)
 
 	gvgAddress := []sdk.AccAddress{sample.RandAccAddress(), sample.RandAccAddress(), sample.RandAccAddress()}
 
@@ -133,6 +139,7 @@ func TestTryResumeStreamRecord_ResumeInMultipleBlocks(t *testing.T) {
 	// try to resume stream record
 	err := keeper.TryResumeStreamRecord(ctx, streamRecord, rate.SubRaw(10).MulRaw(int64(params.VersionedParams.ReserveTime)))
 	require.NoError(t, err) //only added static balance
+	require.Equal(t, []types.AutoSettleRecord{previousSettle}, keeper.GetAllAutoSettleRecord(ctx))
 	found := keeper.ExistsAutoResumeRecord(ctx, ctx.BlockTime().Unix(), user)
 	require.True(t, !found)
 	streamRecord, _ = keeper.GetStreamRecord(ctx, user)
@@ -140,6 +147,7 @@ func TestTryResumeStreamRecord_ResumeInMultipleBlocks(t *testing.T) {
 
 	err = keeper.TryResumeStreamRecord(ctx, streamRecord, rate.MulRaw(int64(params.VersionedParams.ReserveTime)))
 	require.NoError(t, err)
+	require.Empty(t, keeper.GetAllAutoSettleRecord(ctx))
 
 	// still frozen
 	userStreamRecord, _ := keeper.GetStreamRecord(ctx, user)
@@ -164,6 +172,10 @@ func TestTryResumeStreamRecord_ResumeInMultipleBlocks(t *testing.T) {
 	require.True(t, userStreamRecord.Status == types.STREAM_ACCOUNT_STATUS_ACTIVE)
 	require.Equal(t, userStreamRecord.NetflowRate, rate.Neg())
 	require.Equal(t, userStreamRecord.FrozenNetflowRate, sdkmath.ZeroInt())
+	require.Equal(t, []types.AutoSettleRecord{{
+		Timestamp: userStreamRecord.SettleTimestamp,
+		Addr:      user.String(),
+	}}, keeper.GetAllAutoSettleRecord(ctx))
 
 	gvg1StreamRecord, _ := keeper.GetStreamRecord(ctx, gvg1)
 	require.True(t, gvg1StreamRecord.Status == types.STREAM_ACCOUNT_STATUS_ACTIVE)
@@ -307,7 +319,7 @@ func TestTryResumeStreamRecord_ResumeInMultipleBlocks_BalanceNotEnoughFinally(t 
 
 func TestAutoSettle_AccountIsInResuming(t *testing.T) {
 	keeper, ctx, _ := makePaymentKeeper(t)
-	ctx = ctx.WithBlockTime(time.Now())
+	ctx = withAutoSettleQueueUpgrade(ctx.WithBlockTime(time.Now()))
 
 	// resume account in multiple blocks
 	params := keeper.GetParams(ctx)
@@ -367,13 +379,17 @@ func TestAutoSettle_AccountIsInResuming(t *testing.T) {
 	_, found := keeper.GetAutoResumeRecord(ctx, ctx.BlockTime().Unix(), user)
 	require.True(t, found)
 
-	// add auto settle record
-	keeper.SetAutoSettleRecord(ctx, &types.AutoSettleRecord{
-		Timestamp: ctx.BlockTime().Unix(),
+	// Keep a matching settle entry while a resume is pending at a later timestamp.
+	userStreamRecord.SettleTimestamp = ctx.BlockTime().Unix() - 1
+	keeper.SetStreamRecord(ctx, userStreamRecord)
+	pendingSettle := types.AutoSettleRecord{
+		Timestamp: userStreamRecord.SettleTimestamp,
 		Addr:      user.String(),
-	})
+	}
+	keeper.SetAutoSettleRecord(ctx, &pendingSettle)
 
 	keeper.AutoSettle(ctx)
+	require.Equal(t, []types.AutoSettleRecord{pendingSettle}, keeper.GetAllAutoSettleRecord(ctx))
 	keeper.AutoResume(ctx)
 	userStreamRecord, _ = keeper.GetStreamRecord(ctx, user)
 	require.True(t, userStreamRecord.Status == types.STREAM_ACCOUNT_STATUS_FROZEN)
@@ -408,7 +424,7 @@ func TestAutoSettle_AccountIsInResuming(t *testing.T) {
 
 func TestAutoSettle_SettleInOneBlock(t *testing.T) {
 	keeper, ctx, depKeepers := makePaymentKeeper(t)
-	ctx = ctx.WithBlockTime(time.Now())
+	ctx = withAutoSettleQueueUpgrade(ctx.WithBlockTime(time.Now()))
 
 	depKeepers.AccountKeeper.EXPECT().HasAccount(gomock.Any(), gomock.Any()).
 		Return(true).AnyTimes()
@@ -427,6 +443,8 @@ func TestAutoSettle_SettleInOneBlock(t *testing.T) {
 		NetflowRate:       rate.Neg(),
 		FrozenNetflowRate: sdkmath.NewInt(0),
 		OutFlowCount:      1,
+		CrudTimestamp:     ctx.BlockTime().Unix(),
+		SettleTimestamp:   ctx.BlockTime().Unix(),
 	}
 	keeper.SetStreamRecord(ctx, userStreamRecord)
 
@@ -462,15 +480,23 @@ func TestAutoSettle_SettleInOneBlock(t *testing.T) {
 	require.True(t, userStreamRecord.Status == types.STREAM_ACCOUNT_STATUS_FROZEN)
 	require.Equal(t, userStreamRecord.NetflowRate, sdkmath.ZeroInt())
 	require.Equal(t, userStreamRecord.FrozenNetflowRate, rate.Neg())
+	require.NotEqual(t, ctx.BlockTime().Unix(), userStreamRecord.SettleTimestamp)
+	require.Empty(t, keeper.GetAllAutoSettleRecord(ctx))
 
 	gvgOutFlow := keeper.GetOutFlow(ctx, user, types.OUT_FLOW_STATUS_FROZEN, gvg)
 	require.Equal(t, gvgOutFlow.Status, types.OUT_FLOW_STATUS_FROZEN)
 	require.Equal(t, gvgOutFlow.Rate, rate)
 }
 
+func withAutoSettleQueueUpgrade(ctx sdk.Context) sdk.Context {
+	return sdk.NewContext(ctx.MultiStore(), ctx.BlockHeader(), false, func(_ sdk.Context, name string) bool {
+		return name == types.AutoSettleQueueUpgrade
+	}, ctx.Logger())
+}
+
 func TestAutoSettle_SettleInMultipleBlocks(t *testing.T) {
 	keeper, ctx, depKeepers := makePaymentKeeper(t)
-	ctx = ctx.WithBlockTime(time.Now())
+	ctx = withAutoSettleQueueUpgrade(ctx.WithBlockTime(time.Now()))
 
 	// freeze account in multiple blocks
 	params := keeper.GetParams(ctx)
@@ -493,6 +519,8 @@ func TestAutoSettle_SettleInMultipleBlocks(t *testing.T) {
 		NetflowRate:       rate.Neg(),
 		FrozenNetflowRate: sdkmath.NewInt(0),
 		OutFlowCount:      3,
+		CrudTimestamp:     ctx.BlockTime().Unix(),
+		SettleTimestamp:   ctx.BlockTime().Unix(),
 	}
 	keeper.SetStreamRecord(ctx, userStreamRecord)
 
@@ -559,14 +587,28 @@ func TestAutoSettle_SettleInMultipleBlocks(t *testing.T) {
 	keeper.SetOutFlow(ctx, user, outFlow3)
 
 	keeper.SetAutoSettleRecord(ctx, &types.AutoSettleRecord{
-		Timestamp: ctx.BlockTime().Unix(),
-		Addr:      user.String(),
+		Timestamp: ctx.BlockTime().Unix() - 2,
+		Addr:      sample.RandAccAddress().String(),
 	})
+	obsoleteSettle := types.AutoSettleRecord{
+		Timestamp: ctx.BlockTime().Unix() - 1,
+		Addr:      user.String(),
+	}
+	keeper.SetAutoSettleRecord(ctx, &obsoleteSettle)
+	dueSettle := types.AutoSettleRecord{Timestamp: userStreamRecord.SettleTimestamp, Addr: user.String()}
+	keeper.SetAutoSettleRecord(ctx, &dueSettle)
 
 	ctx = ctx.WithValue(types.ForceUpdateStreamRecordKey, true)
-	keeper.AutoSettle(ctx) // this is for settle stream, it is counted
+	keeper.AutoSettle(ctx)
+	require.Equal(t, []types.AutoSettleRecord{obsoleteSettle, dueSettle}, keeper.GetAllAutoSettleRecord(ctx))
+
+	keeper.AutoSettle(ctx)
 	userStreamRecord, _ = keeper.GetStreamRecord(ctx, user)
 	require.True(t, userStreamRecord.Status == types.STREAM_ACCOUNT_STATUS_FROZEN)
+	require.Equal(t, []types.AutoSettleRecord{{
+		Timestamp: userStreamRecord.SettleTimestamp,
+		Addr:      user.String(),
+	}}, keeper.GetAllAutoSettleRecord(ctx))
 
 	keeper.AutoSettle(ctx)
 	userStreamRecord, _ = keeper.GetStreamRecord(ctx, user)
@@ -585,6 +627,10 @@ func TestAutoSettle_SettleInMultipleBlocks(t *testing.T) {
 	require.True(t, userStreamRecord.Status == types.STREAM_ACCOUNT_STATUS_FROZEN)
 	require.True(t, userStreamRecord.NetflowRate.IsZero())
 	require.True(t, userStreamRecord.FrozenNetflowRate.Equal(rate.Neg()))
+
+	// When the last active flow uses the full budget, the next pass can finish the record.
+	keeper.AutoSettle(ctx)
+	require.Empty(t, keeper.GetAllAutoSettleRecord(ctx))
 
 	gvg1OutFlow := keeper.GetOutFlow(ctx, user, types.OUT_FLOW_STATUS_FROZEN, gvg1)
 	require.Equal(t, gvg1OutFlow.Status, types.OUT_FLOW_STATUS_FROZEN)
