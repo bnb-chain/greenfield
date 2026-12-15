@@ -138,6 +138,12 @@ func (k Keeper) DeleteGVG(ctx sdk.Context, primarySp *sptypes.StorageProvider, g
 		return types.ErrGVGNotEmpty.Wrap("The virtual payment account still not empty")
 	}
 
+	// Empty objects contribute no StoredSize, and rate limiting can remove all
+	// payment flows while their LVGs still depend on this GVG for cleanup.
+	if k.storageKeeper.HasGVGReferences(ctx, gvgID) {
+		return types.ErrGVGNotEmpty.Wrap("GVG is still referenced by local virtual groups")
+	}
+
 	if ctx.IsUpgraded(upgradetypes.Prairie) {
 		// Settle any remaining balance before deletion to prevent fund lockup
 		gvgPaymentAddr := sdk.MustAccAddressFromHex(gvg.VirtualPaymentAddress)

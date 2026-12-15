@@ -10,6 +10,26 @@ import (
 	vgtypes "github.com/bnb-chain/greenfield/x/virtualgroup/types"
 )
 
+// HasGVGReferences checks persisted LVGs, including those containing only empty
+// objects or belonging to uncharged buckets. Payload size and payment netflow
+// cannot establish that a GVG is unused. Scan existing state so this check also
+// covers LVGs created before the check was introduced, without a backfill.
+func (k Keeper) HasGVGReferences(ctx sdk.Context, gvgID uint32) bool {
+	store := ctx.KVStore(k.storeKey)
+	iter := sdk.KVStorePrefixIterator(store, types.InternalBucketInfoPrefix)
+	defer iter.Close()
+	for ; iter.Valid(); iter.Next() {
+		var info types.InternalBucketInfo
+		k.cdc.MustUnmarshal(iter.Value(), &info)
+		for _, lvg := range info.LocalVirtualGroups {
+			if lvg.GlobalVirtualGroupId == gvgID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (k Keeper) DeleteObjectFromVirtualGroup(ctx sdk.Context, bucketInfo *types.BucketInfo, objectInfo *types.ObjectInfo) error {
 
 	internalBucketInfo := k.MustGetInternalBucketInfo(ctx, bucketInfo.Id)

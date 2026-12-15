@@ -20,6 +20,8 @@ import (
 	"github.com/bnb-chain/greenfield/testutil/sample"
 	"github.com/bnb-chain/greenfield/x/challenge"
 	sptypes "github.com/bnb-chain/greenfield/x/sp/types"
+	storagekeeper "github.com/bnb-chain/greenfield/x/storage/keeper"
+	storagetypes "github.com/bnb-chain/greenfield/x/storage/types"
 	"github.com/bnb-chain/greenfield/x/virtualgroup/keeper"
 	"github.com/bnb-chain/greenfield/x/virtualgroup/types"
 )
@@ -28,12 +30,14 @@ type TestSuite struct {
 	suite.Suite
 
 	cdc                codec.Codec
+	storeKey           *storetypes.KVStoreKey
 	virtualgroupKeeper *keeper.Keeper
 
 	bankKeeper    *types.MockBankKeeper
 	accountKeeper *types.MockAccountKeeper
 	spKeeper      *types.MockSpKeeper
 	paymentKeeper *types.MockPaymentKeeper
+	storageKeeper *types.MockStorageKeeper
 
 	ctx sdk.Context
 }
@@ -49,6 +53,7 @@ func (s *TestSuite) SetupTest() {
 	accountKeeper := types.NewMockAccountKeeper(ctrl)
 	spKeeper := types.NewMockSpKeeper(ctrl)
 	paymentKeeper := types.NewMockPaymentKeeper(ctrl)
+	storageKeeper := types.NewMockStorageKeeper(ctrl)
 
 	s.ctx = testCtx.Ctx
 	s.virtualgroupKeeper = keeper.NewKeeper(
@@ -63,10 +68,13 @@ func (s *TestSuite) SetupTest() {
 	)
 
 	s.cdc = encCfg.Codec
+	s.storeKey = key
 	s.bankKeeper = bankKeeper
 	s.accountKeeper = accountKeeper
 	s.spKeeper = spKeeper
 	s.paymentKeeper = paymentKeeper
+	s.storageKeeper = storageKeeper
+	s.virtualgroupKeeper.SetStorageKeeper(storageKeeper)
 
 	err := s.virtualgroupKeeper.SetParams(s.ctx, types.DefaultParams())
 	s.Require().NoError(err)
@@ -170,6 +178,7 @@ func (s *TestSuite) setupGVGForDelete(ctx sdk.Context) (
 func (s *TestSuite) TestDeleteGVG_BeforePrairie_SkipsSettlement() {
 	// s.ctx has nil upgradeChecker → IsUpgraded returns false for all
 	primarySp, _, _, _ := s.setupGVGForDelete(s.ctx)
+	s.storageKeeper.EXPECT().HasGVGReferences(gomock.Any(), uint32(1)).Return(false)
 
 	// IsEmptyNetFlow called twice:
 	// 1) GVG payment address check
@@ -206,6 +215,7 @@ func (s *TestSuite) TestDeleteGVG_AfterPrairie_SettlesBalance() {
 	)
 
 	primarySp, secondarySp, _, _ := s.setupGVGForDelete(ctx)
+	s.storageKeeper.EXPECT().HasGVGReferences(gomock.Any(), uint32(1)).Return(false)
 
 	// 1) IsEmptyNetFlow for GVG — allows deletion to proceed
 	s.paymentKeeper.EXPECT().IsEmptyNetFlow(gomock.Any(), gomock.Any()).
@@ -242,4 +252,33 @@ func (s *TestSuite) TestDeleteGVG_AfterPrairie_SettlesBalance() {
 	// GVG should be deleted
 	_, found := s.virtualgroupKeeper.GetGVG(ctx, 1)
 	require.False(s.T(), found)
+}
+
+func (s *TestSuite) TestDeleteGVG_RejectsReferencedEmptyGroup() {
+	// Use the authorized primary SP and enable Prairie, as on the reported
+	// path. No malicious SP, payload bytes, or active payment flow is needed.
+	ctx := sdk.NewContext(s.ctx.MultiStore(), s.ctx.BlockHeader(), false,
+		func(_ sdk.Context, name string) bool { return name == upgradetypes.Prairie }, s.ctx.Logger())
+	primarySp, _, gvg, family := s.setupGVGForDelete(ctx)
+	require.Zero(s.T(), gvg.StoredSize)
+	// Persist an LVG through the real storage keeper. Only the account/payment
+	// dependencies are mocked; reference detection reads the actual KV state.
+	sk := storagekeeper.NewKeeper(s.cdc, s.storeKey, s.storeKey, nil, nil, nil, nil, nil, nil, "")
+	sk.SetInternalBucketInfo(ctx, math.NewUint(1), &storagetypes.InternalBucketInfo{
+		TotalChargeSize: 1024,
+		LocalVirtualGroups: []*storagetypes.LocalVirtualGroup{
+			{Id: 1, GlobalVirtualGroupId: gvg.Id, StoredSize: 0, TotalChargeSize: 1024},
+		},
+	})
+	s.virtualgroupKeeper.SetStorageKeeper(sk)
+	s.paymentKeeper.EXPECT().IsEmptyNetFlow(gomock.Any(), gomock.Any()).Return(true)
+	// No settlement, refund, or secondary SP lookup may occur on rejection.
+	err := s.virtualgroupKeeper.DeleteGVG(ctx, primarySp, gvg.Id)
+	require.ErrorIs(s.T(), err, types.ErrGVGNotEmpty)
+	stored, found := s.virtualgroupKeeper.GetGVG(ctx, gvg.Id)
+	require.True(s.T(), found)
+	require.Equal(s.T(), gvg, stored)
+	storedFamily, found := s.virtualgroupKeeper.GetGVGFamily(ctx, family.Id)
+	require.True(s.T(), found)
+	require.Equal(s.T(), family, storedFamily)
 }
