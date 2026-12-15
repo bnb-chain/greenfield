@@ -20,6 +20,8 @@ import (
 	"github.com/bnb-chain/greenfield/testutil/sample"
 	"github.com/bnb-chain/greenfield/x/challenge"
 	sptypes "github.com/bnb-chain/greenfield/x/sp/types"
+	storagekeeper "github.com/bnb-chain/greenfield/x/storage/keeper"
+	storagetypes "github.com/bnb-chain/greenfield/x/storage/types"
 	"github.com/bnb-chain/greenfield/x/virtualgroup/keeper"
 	"github.com/bnb-chain/greenfield/x/virtualgroup/types"
 )
@@ -27,6 +29,7 @@ import (
 type TestSuite struct {
 	suite.Suite
 
+	storeKey           *storetypes.KVStoreKey
 	cdc                codec.Codec
 	virtualgroupKeeper *keeper.Keeper
 
@@ -66,6 +69,7 @@ func (s *TestSuite) SetupTest() {
 
 	s.virtualgroupKeeper.SetStorageKeeper(storageKeeper)
 
+	s.storeKey = key
 	s.cdc = encCfg.Codec
 	s.bankKeeper = bankKeeper
 	s.accountKeeper = accountKeeper
@@ -289,4 +293,36 @@ func (s *TestSuite) TestDeleteGVG_RequiresReferenceCheck() {
 		s.Require().True(found)
 		s.Require().Equal(family, gotFamily)
 	}
+}
+
+func (s *TestSuite) TestDeleteGVG_RejectsReferencedEmptyGroup() {
+	// Use the authorized primary SP and enable Prairie, as on the reported
+	// path. No malicious SP, payload bytes, or active payment flow is needed.
+	ctx := sdk.NewContext(s.ctx.MultiStore(), s.ctx.BlockHeader(), false,
+		func(_ sdk.Context, name string) bool {
+			return name == upgradetypes.Prairie || name == storagetypes.GVGReferenceIndexUpgrade
+		}, s.ctx.Logger())
+	primarySp, _, gvg, family := s.setupGVGForDelete(ctx)
+	require.Zero(s.T(), gvg.StoredSize)
+	// Persist an LVG through the real storage keeper. Only the account/payment
+	// dependencies are mocked; reference detection reads the actual KV state.
+	sk := storagekeeper.NewKeeper(s.cdc, s.storeKey, s.storeKey, nil, nil, nil, nil, nil, nil, "")
+	s.Require().NoError(sk.MigrateGVGReferenceIndex(ctx))
+	sk.SetInternalBucketInfo(ctx, math.NewUint(1), &storagetypes.InternalBucketInfo{
+		TotalChargeSize: 1024,
+		LocalVirtualGroups: []*storagetypes.LocalVirtualGroup{
+			{Id: 1, GlobalVirtualGroupId: gvg.Id, StoredSize: 0, TotalChargeSize: 1024},
+		},
+	})
+	s.virtualgroupKeeper.SetStorageKeeper(sk)
+	s.paymentKeeper.EXPECT().IsEmptyNetFlow(gomock.Any(), gomock.Any()).Return(true)
+	// No settlement, refund, or secondary SP lookup may occur on rejection.
+	err := s.virtualgroupKeeper.DeleteGVG(ctx, primarySp, gvg.Id)
+	require.ErrorIs(s.T(), err, types.ErrGVGNotEmpty)
+	stored, found := s.virtualgroupKeeper.GetGVG(ctx, gvg.Id)
+	require.True(s.T(), found)
+	require.Equal(s.T(), gvg, stored)
+	storedFamily, found := s.virtualgroupKeeper.GetGVGFamily(ctx, family.Id)
+	require.True(s.T(), found)
+	require.Equal(s.T(), family, storedFamily)
 }
